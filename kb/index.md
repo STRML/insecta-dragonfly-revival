@@ -17,6 +17,7 @@ Structured, leaf-noded technical archive for this **Insecta Tech Dragonfly** 6-D
 - [e-stop-design.md](./hardware/e-stop-design.md) — Fail-safe hardware E-stop design (reusing a Fanatec Podium Kill Switch via 24V DC AC contactor vs. inline mains E-stop box, plus why never to break the DC bus)
 
 ## Firmware & Protocols
+- [insecta-vs-stock-odrive-0.4.8.md](./firmware/insecta-vs-stock-odrive-0.4.8.md) — Address-verified binary diff against stock ODrive `fw-v0.4.8` (`vdiv` velocity inversion bug, `P 3` sign bug, dead overvoltage fault, 150 ms `charge_pump` watchdog, 24 s auto-homing, `P 1` vel_limit crush)
 - [insecta-odrive-0.4.8-analysis.md](./firmware/insecta-odrive-0.4.8-analysis.md) — Complete reverse engineering of `odrive/firmware-axis-56.bin` (ODrive `0.4.8-dev`, 460800 baud UART4, custom controller structs, recovered Axis 5–6 NVM)
 - [serial-lock-and-cloning.md](./firmware/serial-lock-and-cloning.md) — Exact ARM disassembly of the 64-bit STM32 serial-number lock (`0x0000207835843056` at `0x0219a0` / `beq` at `0x02181a`) and exact patching/cloning procedure
 - [protocol-udp-and-uart.md](./firmware/protocol-udp-and-uart.md) — End-to-end protocol reference: PC UDP port `20108` (`P3`, `P2`, `A ...`) → bridge → ODrive UART ASCII (`A`, `C`, `E`, `G`, `P`, `T`, `x`, `c8`, `D1 T999/1000/1001/1010`)

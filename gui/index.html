@@ -130,14 +130,16 @@
       <!-- TAB 2: INSECTA TUNING & TACTILE -->
       <div class="tab-pane" id="tab-tuning">
         <div class="info-box">
-          <strong>How Insecta 0.4.8-dev Tuning Works:</strong> On <strong>Ethernet UDP</strong>, these 6 gains ride inside every <code>A</code> motion frame (and take effect immediately when lifted). On <strong>USB CDC</strong>, they transmit via <code>G 0 ...</code>. Always start at <strong>40% Safe Starter</strong> and raise one slider at a time — never jump straight to 100% on a newly rebuilt rig. Hover any <span class="tip-badge">?</span> for exact firmware math.
+          <strong>Insecta 0.4.8-dev Firmware Quirks (Disassembly Verified):</strong>
+          (1) <code>G</code> divides by <code>vel_pct</code> (<code>0x0802068a vdiv.f32</code>), so <strong>100% is the slowest/nominal speed</strong> (204,800 counts/s) and lower values run <em>faster</em> — keep Vel Limit at <strong>100%</strong> and slow down using <strong>Acceleration</strong> + Tab 4's <strong>Slew-Rate Limiter</strong>.
+          (2) Firmware clamps Travel Scale to <strong>20–100%</strong>; keep <strong>100%</strong> on UDP so <code>P3</code> center (70,000 counts) matches the first <code>A</code> frame with zero step drop. Hover any <span class="tip-badge">?</span> for exact firmware math.
         </div>
 
         <div class="row-inline" style="justify-content:space-between; margin-bottom:8px;">
           <div class="section-label" style="margin:0;">Live G-Frame Gains (Firmware <code>0x0802060c</code>)</div>
           <div class="row-inline">
-            <button class="btn btn-sm btn-lift" id="btnTuneSafe" title="Safe starting profile: 40% speed/accel/travel, 50% gain/response, 0% RPM vib">40% Safe Starter</button>
-            <button class="btn btn-sm btn-warn-outline" id="btnTuneFull" title="WARNING: Full 750 mm/s speed, 100% accel, 100% travel (513 mm) — requires confirmation on hardware">100% Full</button>
+            <button class="btn btn-sm btn-lift" id="btnTuneSafe" title="vdiv-safe starting profile: 100% Vel Limit (slowest nominal), 40% Accel, 50% Gain/Response, 0% RPM vib, 100% Travel (matches P3 center)">Safe Starter (vdiv-safe)</button>
+            <button class="btn btn-sm btn-warn-outline" id="btnTuneFull" title="Full 100% Accel/Gain/Response/Travel — requires PARKED + confirmation on hardware">100% Full</button>
           </div>
         </div>
         <div class="slider-grid" id="tuningSliders"></div>
@@ -194,18 +196,18 @@
           </div>
         </div>
 
-        <div class="section-label">Direct Single-Motor Bench Move (<code>x &lt;motor&gt; &lt;pos&gt; &lt;speed&gt;</code>) <span class="tip-badge" title="Firmware 0x0802169c: sets control_mode=3 (position) and moves one motor in raw encoder counts. 4,096 counts = 15 mm (1 rev). Strictly blocked on UDP so broadcast cannot move 3 boards at once; requires USB CDC + ARMED + Detached Bench Mode.">?</span></div>
+        <div class="section-label">Direct Single-Motor Bench Command (<code>x &lt;motor&gt; &lt;u16_pos&gt; &lt;rpm&gt;</code>) <span class="tip-badge" title="Firmware 0x0802169c: pos is 16-bit 0..65535 and speed is motor RPM (overwrites vel_limit = rpm/60*4096). Note: 0.4.8-dev passes vel_setpoint=0 so x does not move the shaft; use Detached Bench Mode Axis sliders for live motion. USB CDC only (blocked on UDP).">?</span></div>
         <div class="control-help" style="margin-bottom:6px;">
-          4,096 counts = 15 mm (1 ballscrew rev) &middot; Hard-capped at 40,000 counts (~146 mm) &amp; 5,000 counts/s (~18 mm/s). <strong>USB CDC + Detached Bench Mode only</strong> (blocked on UDP).
+          <strong>Firmware note (<code>0x0802169c</code>):</strong> <code>pos</code> is 16-bit (<code>0–65535</code>) and <code>speed</code> is motor <strong>RPM</strong> (<code>100–3000</code>). Because <code>0.4.8-dev</code> passes <code>vel_setpoint = 0</code>, <code>x</code> overwrites <code>vel_limit</code> and echoes position without moving the shaft. <strong>USB CDC + Detached Bench Mode only</strong>.
         </div>
         <div class="row-inline">
           <select id="xMotor" title="0 = axis0 (Axes 1, 3, or 5) · 1 = axis1 (Axes 2, 4, or 6)">
             <option value="0">Motor 0 (axis0: 1/3/5)</option>
             <option value="1">Motor 1 (axis1: 2/4/6)</option>
           </select>
-          <input type="number" id="xPos" value="4096" min="0" max="40000" step="500" style="width:110px" title="Target position in encoder counts (0–40,000; 4,096 = 15 mm)">
-          <input type="number" id="xSpeed" value="1000" min="100" max="5000" step="100" style="width:95px" title="Move speed in counts/s (100–5,000; 4,096 counts/s = 15 mm/s)">
-          <button class="btn btn-sm btn-primary" id="btnSendX">Send x Move</button>
+          <input type="number" id="xPos" value="4096" min="0" max="40000" step="500" style="width:110px" title="16-bit target (0–40,000)">
+          <input type="number" id="xSpeed" value="500" min="100" max="3000" step="100" style="width:95px" title="Motor speed in RPM (100–3,000; 3000 RPM = 204,800 counts/s)">
+          <button class="btn btn-sm btn-primary" id="btnSendX">Send x Cmd</button>
         </div>
       </div>
 

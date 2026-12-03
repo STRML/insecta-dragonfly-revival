@@ -19,11 +19,12 @@ I ordered this Dragonfly in September 2019 from Insecta Tech (Robson CNC, Pretor
 
 In December 2026 I went back through my old backups, including a 1 MB ST-Link dump (`odrive/firmware-axis-56.bin`) I had pulled in October 2023 and thought had failed. It didn't fail. The full custom ODrive `0.4.8-dev` binary and original Sector 11 NVM were sitting intact inside that file the entire time.
 
-Disassembling it explained every single mystery:
+Disassembling it - and diffing the binary function-by-function against stock ODrive `fw-v0.4.8` - explained every mystery and uncovered five serious bugs baked into Insecta's shipped firmware:
 
 1. **Why boards couldn't be cloned:** `ASCII_protocol_process_line()` at `0x08021808` compares the STM32's 64-bit hardware `serial_number` against a literal baked into flash at `0x0219a0`. On a mismatch, USB `odrivetool` still works, while every motion command over UART is silently dropped.
 2. **Why the rig lifted unevenly and lagged for years:** The three boards shipped with conflicting configs - Board 1-2 and Board 3-4 both had `drive_id = 120`, Board 3-4 and 5-6 were capped at `vel_limit = 10000` (20x slower than Board 1-2's `204800`), and Board 5-6 had `trav_upper_lim = 177000` (+26% taller than `140000` on Axes 1-4).
 3. **Why Board 5-6 stopped responding to the rig:** I had flashed mainline ODrive `0.5.6` onto it in 2024 while trying to recover it, which wiped Insecta's `460800`-baud `P2`/`P3`/`A`/`G` UART4 handler. Live USB probing on December 2, 2026 confirmed Board 5-6 is still alive at `20.97 V`, with `axis0` healthy in `CLOSED_LOOP_CONTROL` and `axis1` waiting on its detached `AS5047P` magnetic encoder endcap.
+4. **Bugs inside Insecta's `0.4.8-dev` firmware itself:** Diffing `firmware-axis-56.bin` against stock `fw-v0.4.8` turned up an inverted `vdiv.f32` velocity limit (`0x0802068a`, where `40%` runs 2.5x faster than `100%`), a `P 3` sign bug that drives upward into the upper stop if called above `1.2x` center (`0x08010364`), unreachable overvoltage fault code (`0x0800e2ec`), a `P 1` soft-stop that permanently crushes `vel_limit` to `~1980 counts/s` (`0x080104b6`), and a 150 ms `charge_pump` latch that freezes motion until `P 0`/`P 3`. Full address-by-address diff: **[kb/firmware/insecta-vs-stock-odrive-0.4.8.md](kb/firmware/insecta-vs-stock-odrive-0.4.8.md)**.
 
 Read the full story in **[TIMELINE.md](TIMELINE.md)**.
 
@@ -107,6 +108,7 @@ Both firmware tracks are built and verified in this repo:
 - [x] Probed all 3 boards live (`20.4-21.4 V` bus healthy; all 3 turned out to be on mainline `0.5.6`, making the Oct 2023 ST-Link dump the only surviving copy of Insecta `0.4.8-dev`)
 - [x] Flashed all 3 boards to unlocked Insecta `0.4.8-dev` (`12 d0 -> 12 e0`) over USB DFU and verified live on silicon (`C 8 0` / `C 8 1` answered on Boards 1-2 and 3-4 despite different STM32 serials)
 - [x] Unified configs (`drive_id` `120`/`121`/`122`, `trav_upper_lim = 140000`, `vel_limit = 204800`) and verified index-search + closed-loop hold with zero errors on **5 of 6 axes** (Axes 1-5)
+- [x] Diffed `firmware-axis-56.bin` function-by-function against stock ODrive `fw-v0.4.8` ([insecta-vs-stock-odrive-0.4.8.md](kb/firmware/insecta-vs-stock-odrive-0.4.8.md)), documented 5 firmware bugs, and hardened the local Mission Control GUI (`gui/`) + stateful safety fuzzer (`tests/test_gui_safety.py`) around them
 - [ ] Clean/reflow Axis 6's `AS5047P` endcap solder joints, insulate exposed UART splices, and bench-calibrate Axis 6 horizontally
 - [ ] Reattach Axis 6 and run first synchronized `P3`/`P2` 6-DOF lift over Ethernet
 
@@ -119,7 +121,8 @@ Full bench-by-bench record in **[DEVICE_LOG.md](DEVICE_LOG.md)**.
 | [TIMELINE.md](TIMELINE.md) | Chronological story of the build, failures, dead ends, and reverse engineering (2019-2026) |
 | [DEVICE_LOG.md](DEVICE_LOG.md) | Timestamped log of every live read, DFU flash, config write, and verification on the rig |
 | [gui/](gui/) | **Dragonfly Mission Control** local web GUI (`python3 gui/server.py`) - 3D hexapod visualizer, all Insecta `0.4.8-dev` controls (`P0`-`P3`, `A`, `G`, `T 48`/`T 100`, `E2`, `C 8`, `x`), Axis 6 hand-spin encoder monitor + calibration wizard, and FlyPT Mover UDP safety proxy |
-| [kb/index.md](kb/index.md) | Structured technical knowledge base (hardware, [E-stop design](kb/hardware/e-stop-design.md), firmware disassembly, protocols, calibration) |
+| [tests/](tests/) | Zero-dependency stateful safety fuzzer and mock UDP/PTY CDC hardware regression suite (`python3 -m unittest tests/test_gui_safety.py`) |
+| [kb/index.md](kb/index.md) | Structured technical knowledge base (hardware, [E-stop design](kb/hardware/e-stop-design.md), [Insecta vs stock 0.4.8 firmware diff](kb/firmware/insecta-vs-stock-odrive-0.4.8.md), protocols, calibration) |
 | [plans/README.md](plans/README.md) | Phased revival plans, safety gates, and bench checklists |
 | [tools/](tools/) | Python scripts for patching, auditing dumps, cross-compiling `0.5.6` `v3.6-24V`, probing live ODrives, and UDP/serial testing |
 | [build/](build/) | Ready-to-flash Track A / Track B `.bin`/`.hex` firmware images and unified JSON configs |

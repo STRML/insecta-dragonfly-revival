@@ -331,14 +331,14 @@
   const TUNE_DEFS = [
     {
       key: "vel_limit",
-      label: "Vel Limit",
+      label: "Vel Limit (vdiv bug!)",
       min: 10,
       max: 100,
-      def: 40,
+      def: 100,
       unit: "%",
-      help: "Top actuator speed (100% = 204,800 counts/s ≈ 750 mm/s)",
-      tip: "Firmware 0x0802060c: vel_limit = 3000/60 * 4096 * (val/100). At 40% = 300 mm/s; at 100% = 750 mm/s. Start at 40-50% until motion feels predictable.",
-      fmt: (v) => `${v}% (~${Math.round(v * 7.5)} mm/s)`,
+      help: "KEEP AT 100%! Insecta 0x0802068a divides by val — <100% runs FASTER (CDC pinned to 100%)",
+      tip: "FIRMWARE BUG (0x0802068a vdiv.f32): vel_limit = (turns/60) / (val*0.01) * cpr! 100% = 204,800 counts/s (750 mm/s, slowest nominal); 40% = 512,000 (2.5x faster!); 10% = 2,048,000 (10x!). Keep at 100% and limit speed with Acceleration + Tab 4 Slew Limiter.",
+      fmt: (v) => v === 100 ? "100% (nominal)" : `${v}% (⚠ ${(100 / Math.max(1, v)).toFixed(1)}x FASTER!)`,
     },
     {
       key: "accel",
@@ -387,12 +387,12 @@
     {
       key: "travel",
       label: "Travel Scale",
-      min: 10,
+      min: 20,
       max: 100,
-      def: 40,
+      def: 100,
       unit: "%",
-      help: "Hard stroke scalar (40% ≈ 205 mm, 100% ≈ 513 mm) — PARKED only on HW",
-      tip: "Firmware 0x0802060c: travel = val * 0.01, multiplying trav_upper_lim (140,000 counts = 513 mm). Locked while lifted on real hardware to prevent instant vertical height jumps — Park (P2) first to adjust.",
+      help: "Firmware range 20–100% (100% matches boot P3 height; PARKED only on HW)",
+      tip: "Firmware 0x080206bc clamps travel to [20, 100]%. Keep at 100% on UDP so boot P3 lift (70,000 counts) matches the first A-frame with zero vertical drop. Locked while lifted/descending.",
       fmt: (v) => `${v}% (~${Math.round(v * 5.13)} mm)`,
     },
   ];
@@ -768,19 +768,23 @@
     pPow.className = "pill " + (s.power_state === "LIFTED" ? "ok" : s.power_state === "ESTOPPED" ? "danger" : "warn");
     const powLabel = s.power_state === "LIFTING"
       ? `RIG: LIFTING (${s.lift_remaining_s.toFixed(1)}s)`
-      : ({
-          LIFTED: "RIG: LIFTED (P3)",
-          PARKED: "RIG: PARKED (P2)",
-          PAUSED: "RIG: FROZEN",
-          ESTOPPED: "RIG: E-STOPPED",
-        }[s.power_state] || `RIG: ${s.power_state}`);
+      : s.power_state === "PARKING"
+        ? `RIG: PARKING (${(s.park_remaining_s || 0).toFixed(1)}s)`
+        : ({
+            LIFTED: "RIG: LIFTED (P3)",
+            PARKED: "RIG: PARKED (P2)",
+            PAUSED: "RIG: FROZEN",
+            ESTOPPED: "RIG: E-STOPPED",
+          }[s.power_state] || `RIG: ${s.power_state}`);
     $("pillPowerText").textContent = powLabel;
 
     $("btnResume").disabled = s.power_state !== "PAUSED";
     $("btnPause").disabled = s.power_state !== "LIFTED";
+    // Forbid re-lifting on real hardware unless fully PARKED or ESTOPPED (prevents 0x08010364 upward-runaway sign bug!)
+    $("btnLift").disabled = s.transport !== "sim" && ["LIFTING", "LIFTED", "PAUSED", "PARKING"].includes(s.power_state);
 
-    // Lock Travel Scale & 100% Full while lifted on real hardware (prevents +154 mm step jump!)
-    const travelLocked = s.transport !== "sim" && ["LIFTING", "LIFTED", "PAUSED"].includes(s.power_state);
+    // Lock Travel Scale & 100% Full while elevated or descending on real hardware
+    const travelLocked = s.transport !== "sim" && ["LIFTING", "LIFTED", "PAUSED", "PARKING"].includes(s.power_state);
     const travelEl = $("tune_travel");
     if (travelEl) travelEl.disabled = travelLocked;
     $("btnTuneFull").disabled = travelLocked;
@@ -926,7 +930,8 @@
 
     const cfg = s.last_parsed?.config_dump;
     const ser = s.last_parsed?.serial;
-    if (cfg || ser) {
+    const sts = s.last_parsed?.status;
+    if (cfg || ser || sts) {
       const items = [];
       if (ser) items.push(["Serial", ser.serial_hex]);
       if (cfg) {
@@ -935,9 +940,15 @@
         items.push(["CPR", cfg.cpr]);
         items.push(["Pitch", `${cfg.pitch_mm} mm`]);
         items.push(["Stroke", `${cfg.stroke_mm} mm`]);
-        items.push(["Peak I", `${cfg.current_peak_a} A`]);
+        items.push(["Peak I", `${cfg.current_peak_a} A (×${cfg.current_lim_tolerance})`]);
         items.push(["OV Trip", `${cfg.ov_trip_v} V`]);
-        items.push(["Startup", `idx=${cfg.startup_idx} cl=${cfg.startup_cl}`]);
+        items.push(["Pre-Cal", `enc=${cfg.encoder_pre_calibrated} mot=${cfg.motor_pre_calibrated}`]);
+      }
+      if (sts && sts.vbus_v !== undefined) {
+        items.push(["Vbus", `${sts.vbus_v} V`]);
+        items.push(["Iq / Ibus", `${sts.iq_a} / ${sts.ibus_total_a} A`]);
+        items.push(["Inv Temp", `${sts.inv_temp_c} °C`]);
+        items.push(["Pos / Vel", `${sts.pos_est} / ${sts.vel_est}`]);
       }
       $("decodedCfg").innerHTML = items.map(([k, v]) => `<div class="kv"><div class="k">${k}</div><div class="v">${escapeHtml(v)}</div></div>`).join("");
     }
@@ -1050,7 +1061,7 @@
         }
         const ok = await confirmModal(
           "Send P3 LIFT to REAL HARDWARE?",
-          "Confirm:\n• All 6 actuators are mechanically bolted to the platform (including Axis 6!)\n• Area around the platform is clear\n• Physical AC E-stop / breaker is within reach\n\n(A 6-second homing lockout will run before live motion unlocks.)",
+          "Confirm:\n• At least 25 s elapsed since PSU power-on (auto boot deadstop homing finished!)\n• All 6 actuators are mechanically bolted (including Axis 6!)\n• Area around the platform is clear\n• Physical AC E-stop / breaker is within reach\n\n(A 10-second lift lockout will run before live motion unlocks.)",
           "Send P3 Lift"
         );
         if (!ok) return;
@@ -1133,9 +1144,10 @@
     $("btnTuneSafe").addEventListener("click", () => {
       document.activeElement?.blur?.();
       pushUndo();
-      const payload = { vel_limit: 40, accel: 40, gain: 50, response: 50, rpm_gain: 0 };
-      if (!isLiveHardware() || !["LIFTING", "LIFTED", "PAUSED"].includes(serverState?.power_state)) {
-        payload.travel = 40;
+      // vel_limit=100 is slowest/nominal on 0.4.8-dev (vdiv.f32 bug at 0x0802068a!)
+      const payload = { vel_limit: 100, accel: 40, gain: 50, response: 50, rpm_gain: 0 };
+      if (!isLiveHardware() || !["LIFTING", "LIFTED", "PAUSED", "PARKING"].includes(serverState?.power_state)) {
+        payload.travel = 100;
       }
       api("/api/tuning", payload);
     });

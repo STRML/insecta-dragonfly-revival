@@ -267,7 +267,7 @@
     <Visible>False</Visible>
     <CONTROLS>
       <NUDInterval>5</NUDInterval>
-      <NUDStartTime>5000</NUDStartTime>
+      <NUDStartTime>10000</NUDStartTime>
       <NUDStopTime>0</NUDStopTime>
       <NUDPort>20108</NUDPort>
       <NUDIP1>255</NUDIP1>
@@ -276,7 +276,7 @@
       <NUDIP4>255</NUDIP4>
       <NUDInPort>10001</NUDInPort>
       <TXTStopString>P2&lt;13&gt;</TXTStopString>
-      <TXTSendString>A &lt;Axis1a&gt; &lt;Axis2a&gt; &lt;Axis3a&gt; &lt;Axis4a&gt; &lt;Axis5a&gt; &lt;Axis6a&gt; 0 0 50 50 50 50 0 50&lt;13&gt;</TXTSendString>
+      <TXTSendString>A &lt;Axis1a&gt; &lt;Axis2a&gt; &lt;Axis3a&gt; &lt;Axis4a&gt; &lt;Axis5a&gt; &lt;Axis6a&gt; 0 0 100 40 50 50 0 100&lt;13&gt;</TXTSendString>
       <TXTStartString>P3&lt;13&gt;</TXTStartString>
       <TXTUniqueName>13</TXTUniqueName>
       <TXTInputString></TXTInputString>

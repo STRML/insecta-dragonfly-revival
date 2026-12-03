@@ -106,6 +106,20 @@ Everything clicked in a single teardown and reverse-engineering session:
 - Loaded unified configs (`drive_id` `120`/`121`/`122`, `trav_upper_lim = 140000`, `vel_limit = 204800`, `70 A`) using `tools/track_a_configure.py` and verified `ENCODER_INDEX_SEARCH` + `CLOSED_LOOP_CONTROL` with zero errors on **Axes 1, 2, 3, 4, and 5** (full log in [DEVICE_LOG.md](DEVICE_LOG.md)).
 - Left **Axis 6** safely in `IDLE` (`startup_* = False`) pending endcap solder inspection and horizontal bench calibration.
 
+## December 3, 2026 - Diffing Insecta 0.4.8-dev against stock ODrive 0.4.8
+
+Before lifting the rig with a custom control UI (`gui/`), I pulled upstream ODrive `fw-v0.4.8` and diffed every function in `odrive/firmware-axis-56.bin` against stock `ODriveFirmware_v3.5-24V-0.4.8.elf`. That turned up five real bugs shipped inside Insecta's compiled firmware (full address-by-address map in [kb/firmware/insecta-vs-stock-odrive-0.4.8.md](kb/firmware/insecta-vs-stock-odrive-0.4.8.md)):
+
+| Firmware bug / quirk | Address | What actually happens on silicon |
+|---|---|---|
+| `G` command `vel_limit` inversion (`vdiv.f32`) | `0x0802068a` | Divides by `vel_pct * 0.01` instead of multiplying. `100` gives `204,800 counts/s`; a "safe" `40%` sets `512,000 counts/s` (2.5x faster), `10%` sets `2,048,000` (10x faster), and `0` sets `+Inf`. |
+| `P 3` lift sign bug + 8-9 s settling time | `0x08010364`, `0x08020ac2` | Position mode caps `|pos_err * pos_gain|` against `|vel_setpoint|` without copying sign. Calling `P 3` above `1.2x` target height drives **upward into the upper travel limit** instead of down to center. Full lift takes `8.03-8.94 s`, and incoming `A` frames hijack it early. |
+| Overvoltage fault is unreachable dead code | `0x0800e2ec` | Copy-paste bug increments `undervolt_cnt` (`[r4, #76]`) instead of `overvolt_cnt` (`[r4, #80]`), then checks `[r4, #80] > 79`. `AXIS_ERROR_DC_BUS_OVER_VOLTAGE` can never trip; on Board 1-2 (`v_ov = 25 V` on a 24 V bus), the active 80% brake clamp margin is also `< 2.0 V` and disabled. |
+| `P 1` soft-stop permanently crushes `vel_limit` | `0x080104b6` | Multiplies `config_.vel_limit *= 0.99` at 8 kHz down to `~1980 counts/s` (57.6 ms stop). Neither `P 0`, `P 2`, nor `P 3` restores it, leaving future moves crawling until a `G` command runs. |
+| 150 ms `charge_pump` latch + 24 s boot auto-homing | `0x08010434`, `0x0800e312` | Good news: comms loss freezes all 6 axes at `vel = 0` in 150 ms (no runaway, no free-fall). Catch: `A` frames cannot clear the latch, so any `> 150 ms` gap freezes the board until `P 0`/`P 2`/`P 3`. Also, boot automatically runs `-2000 counts/s` bottom-deadstop homing at `t = 24 s` without `P 3`, and `dead_lift` (`150` counts) + `x` test moves pass `vel_setpoint = 0` so neither can move the shaft. |
+
+The Mission Control GUI (`gui/server.py`) and its stateful safety fuzzer (`tests/test_gui_safety.py`) now guard against every one of these firmware quirks directly (pinning `vel_limit = 100` on `G`, forbidding re-lifting from `LIFTED`/`PAUSED`, extending the `P 3` lockout to `10 s`, keeping `>= 15-20 Hz` `A` keepalives running while lifted, raising the `travel` floor to `20%`, and restoring `G` after `P 1`).
+
 ---
 
 ## Up next

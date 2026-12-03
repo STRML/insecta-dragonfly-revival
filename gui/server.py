@@ -302,16 +302,16 @@ def parse_insecta_reply(line: str) -> dict[str, Any] | None:
                 "type": "config_dump",
                 "pole_pairs": int(vals[0]),
                 "cpr": int(vals[1]),
-                "calibrated_flag": int(vals[2]),
-                "use_index": int(vals[3]),
+                "use_index": int(vals[2]),
+                "duty_cycle_time_s": int(vals[3]),
                 "ov_trip_v": int(vals[4]),
                 "pitch_mm": int(vals[5]),
                 "current_peak_a": int(vals[6]),
-                "ratio": ratio,
+                "current_lim_tolerance": ratio,
                 "dead_current_a": int(vals[8]),
                 "dead_lift_counts": int(vals[9]),
-                "startup_idx": int(vals[10]),
-                "startup_cl": int(vals[11]),
+                "encoder_pre_calibrated": int(vals[10]),
+                "motor_pre_calibrated": int(vals[11]),
                 "drive_id_idx": did_idx,
                 "drive_id": did,
                 "stroke_mm": int(vals[13]),
@@ -320,7 +320,22 @@ def parse_insecta_reply(line: str) -> dict[str, Any] | None:
         except (ValueError, IndexError, OverflowError):
             return None
     if tag == "T1000" and len(parts) >= 10:
-        return {"type": "status", "fields": parts[3:]}
+        try:
+            fvals = [float(x) for x in parts[4:10]]
+            if not all(math.isfinite(x) for x in fvals):
+                return None
+            return {
+                "type": "status",
+                "axis": int(parts[3]),
+                "vbus_v": round(fvals[0], 2),
+                "ibus_total_a": round(fvals[1], 2),
+                "iq_a": round(fvals[2], 2),
+                "inv_temp_c": round(fvals[3], 1),
+                "pos_est": round(fvals[4], 1),
+                "vel_est": round(fvals[5], 1),
+            }
+        except (ValueError, OverflowError):
+            return None
     if tag == "T1010" and len(parts) >= 6:
         return {"type": "move_echo", "axis": parts[3], "pos": parts[4], "vel": parts[5]}
     return {"type": "raw", "line": line}
@@ -350,19 +365,25 @@ class RigController:
         self.cdc_fd: int | None = None
         self.udp_sock: socket.socket | None = None
 
-        self.power_state = "PARKED"  # PARKED | LIFTING | LIFTED | PAUSED | ESTOPPED
+        self.power_state = "PARKED"  # PARKED | PARKING | LIFTING | LIFTED | PAUSED | ESTOPPED
         self.lift_ready_at = 0.0
+        self.park_ready_at = 0.0
+        self._last_a_tx_ts = 0.0
+        self._bench_move_until = 0.0
+        self._vel_limit_crushed = False  # Set when CDC P 1 crushes config_.vel_limit to ~1980 counts/s
         self.pose = {"surge": 0.0, "sway": 0.0, "heave": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}
         self.axis_override = False
         self.target_axes_u16 = [32767] * 6
         self.output_axes_u16 = [32767.0] * 6
+        # Firmware 0x0802068a vdiv.f32 bug: vel_limit=100 is slowest/nominal (204,800 counts/s); <100 runs FASTER!
+        # Travel=100 matches boot P3 lift height (70,000 counts) so first A-frame has zero vertical step drop.
         self.tuning = {
-            "vel_limit": 40,
+            "vel_limit": 100,
             "accel": 40,
             "gain": 50,
             "response": 50,
             "rpm_gain": 0,
-            "travel": 40,
+            "travel": 100,
         }
         self.tactile = {"rpm": 0, "throttle": 0.0, "bumps": [0.0, 0.0, 0.0, 0.0]}
         self.stream_hz = 20.0
@@ -457,17 +478,21 @@ class RigController:
 
             if self.proxy_running and not self.proxy_forward and self.proxy_preview_axes_u16 is not None and self.transport == "sim":
                 shown_axes = list(self.proxy_preview_axes_u16)
-            elif self.power_state in ("PARKED", "ESTOPPED") and self.transport != "sim":
+            elif self.power_state in ("PARKED", "PARKING", "ESTOPPED") and self.transport != "sim":
                 shown_axes = [0] * 6
             elif self.power_state in ("LIFTED", "LIFTING", "PAUSED"):
                 shown_axes = out_int
             else:
                 shown_axes = tgt
 
-            lift_rem = max(0.0, round(self.lift_ready_at - time.monotonic(), 1)) if self.power_state == "LIFTING" else 0.0
+            now_s = time.monotonic()
+            lift_rem = max(0.0, round(self.lift_ready_at - now_s, 1)) if self.power_state == "LIFTING" else 0.0
+            park_rem = max(0.0, round(self.park_ready_at - now_s, 1)) if self.power_state == "PARKING" else 0.0
             warnings = list(self.safety_warnings)
             if self.transport == "udp" and self.udp_bind_ip == "0.0.0.0" and self.udp_target_ip == "255.255.255.255":
                 warnings.append("macOS 0.0.0.0 -> 255.255.255.255 routes via Wi-Fi! Select your Ethernet interface (en6) in Tab 4.")
+            if self.tuning["vel_limit"] < 100:
+                warnings.append(f"Insecta 0.4.8-dev vdiv bug (0x0802068a): vel_limit={self.tuning['vel_limit']}% runs FASTER than 100%! Keep vel_limit=100%.")
 
             return {
                 "ts": round(time.time(), 3),
@@ -482,6 +507,7 @@ class RigController:
                 "cdc_open": self.cdc_fd is not None,
                 "power_state": self.power_state,
                 "lift_remaining_s": lift_rem,
+                "park_remaining_s": park_rem,
                 "pose": dict(self.pose),
                 "axis_override": self.axis_override,
                 "target_axes_u16": tgt,
@@ -680,45 +706,61 @@ class RigController:
 
     def set_safety(self, armed: bool | None = None, detached_bench_mode: bool | None = None,
                    max_slew: float | None = None) -> dict[str, Any]:
+        # Validate ALL inputs BEFORE mutating any safety state (atomic validation!)
+        clean_slew = _finite_float(max_slew, 2000.0, 25000.0, "max_slew_u16_per_sec") if max_slew is not None else None
+        if armed is not None and not isinstance(armed, bool):
+            raise ValueError("armed must be a boolean")
+        if detached_bench_mode is not None and not isinstance(detached_bench_mode, bool):
+            raise ValueError("detached_bench_mode must be a boolean")
+
+        need_cdc_pause = False
         with self.lock:
-            if armed is not None:
-                want_arm = bool(armed)
-                if want_arm and self.transport == "sim":
+            if armed is True:
+                if self.transport == "sim":
                     raise ValueError("Switch transport to UDP or USB CDC before arming hardware")
-                if want_arm and self.cal_status["running"]:
+                if self.cal_status["running"]:
                     raise PermissionError("Cannot ARM motion transport while 36A Fibre calibration is running")
-                self.armed = want_arm
+
+            if armed is not None:
+                self.armed = armed
                 if not self.armed:
                     self._tx_epoch += 1
                     self.wave["mode"] = "off"
                     self.streaming = False
                     self.proxy_forward = False
                     self.detached_bench_mode = False
-                    if self.power_state in ("LIFTED", "PAUSED"):
-                        self._hold_current_output_position()
+                    self._bench_move_until = 0.0
+                    # If disarming while lifted/moving on hardware, halt cleanly (CDC P 1; UDP stops A -> 150ms hold_zero)
+                    if self.transport != "sim" and self.power_state in ("LIFTING", "LIFTED", "PAUSED"):
+                        if self.power_state == "LIFTED":
+                            self.power_state = "PAUSED"
+                            self._hold_current_output_position()
+                        if self.transport == "cdc":
+                            need_cdc_pause = True
+                            self._vel_limit_crushed = True
                     else:
                         self.axis_override = False
                 else:
                     self._last_heartbeat = time.monotonic()
                     if self.power_state in ("LIFTED", "PAUSED"):
-                        # Hold current physical output position cleanly until operator commands a new pose!
                         self._hold_current_output_position()
                 self.log_wire("SYS", f"Hardware output {'ARMED' if self.armed else 'DISARMED'}")
 
             if detached_bench_mode is not None:
-                want_bench = bool(detached_bench_mode)
-                self.detached_bench_mode = want_bench
-                if not want_bench:
+                self.detached_bench_mode = detached_bench_mode
+                if not detached_bench_mode:
                     if self.power_state in ("LIFTED", "PAUSED"):
-                        # Freeze at current output instead of lurching back to old IK pose!
                         self._hold_current_output_position()
                     else:
                         self.axis_override = False
                         self.target_axes_u16 = compute_ik(self.pose)["u16"]
                 self.log_wire("SYS", f"Detached Bench Mode: {'ON' if self.detached_bench_mode else 'OFF'}")
 
-            if max_slew is not None:
-                self.max_slew_u16_per_sec = _finite_float(max_slew, 2000.0, 25000.0, "max_slew_u16_per_sec")
+            if clean_slew is not None:
+                self.max_slew_u16_per_sec = clean_slew
+
+        if need_cdc_pause:
+            self.send_raw("P 1", flush_cdc=True)
         self.broadcast_state()
         return {
             "ok": True,
@@ -935,18 +977,25 @@ class RigController:
                 self.proxy_forward = False
                 self.power_state = "ESTOPPED"
                 self.lift_ready_at = 0.0
+                self.park_ready_at = 0.0
+                self._bench_move_until = 0.0
                 self._reset_pose_to_center()
                 tr = self.transport
+                if tr == "cdc":
+                    self._vel_limit_crushed = True
 
-            # Send 5x stop frames FIRST so UDP/CDC E-STOP is NEVER delayed behind libusb/Fibre cleanup!
+            # Send stop frames FIRST so UDP/CDC E-STOP is NEVER delayed behind libusb/Fibre cleanup!
+            # On CDC, send P 1 twice (10 ms apart) instead of 5x over 150 ms so we don't toggle hold_zero.
             cmd = "P 1" if tr == "cdc" else "P2"
+            n_frames = 2 if tr == "cdc" else 5
+            spacing = 0.01 if tr == "cdc" else 0.03
             tx_successes = 0
-            for i in range(5):
+            for i in range(n_frames):
                 ok, _ = self.send_raw(cmd, quiet=(i > 0), flush_cdc=(i == 0 and tr == "cdc"))
                 if ok:
                     tx_successes += 1
-                if tr != "sim":
-                    time.sleep(0.03)
+                if tr != "sim" and i + 1 < n_frames:
+                    time.sleep(spacing)
 
             killed_cal, cal_idle_ok = self._kill_fibre_procs()
             if killed_cal and not cal_idle_ok:
@@ -954,10 +1003,10 @@ class RigController:
                 self.broadcast_state()
                 raise RuntimeError("CALIBRATION IDLE ABORT FAILED — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
             if tr != "sim" and tx_successes == 0:
-                self.log_wire("ERR", "E-STOP TX FAILED (0/5 sent) — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
+                self.log_wire("ERR", f"E-STOP TX FAILED (0/{n_frames} sent) — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
                 self.broadcast_state()
                 raise RuntimeError("SOFTWARE E-STOP TX FAILED — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
-            self.log_wire("SYS", f"E-STOP EXECUTED ({tx_successes}/5 stop frames sent, hardware DISARMED)")
+            self.log_wire("SYS", f"E-STOP EXECUTED ({tx_successes}/{n_frames} stop frames sent, hardware DISARMED)")
             self.broadcast_state()
             return {"ok": True, "power_state": "ESTOPPED", "armed": False, "tx_sent": tx_successes}
 
@@ -968,10 +1017,25 @@ class RigController:
                 self.wave["mode"] = "off"
                 self.streaming = False
                 self.proxy_forward = False
-                self.power_state = "PARKED"
                 self.lift_ready_at = 0.0
+                self._bench_move_until = 0.0
                 self._reset_pose_to_center()
                 tr = self.transport
+                t = dict(self.tuning)
+                was_crushed = self._vel_limit_crushed
+                if tr == "sim" or prev_state in ("PARKED", "ESTOPPED"):
+                    self.power_state = "PARKED"
+                    self.park_ready_at = 0.0
+                else:
+                    # Worst-case P 2 descent from 140,000 counts is ~11.2 s -> enforce 11.5 s PARKING settling
+                    self.power_state = "PARKING"
+                    self.park_ready_at = time.monotonic() + 11.5
+            # Restore crushed vel_limit on CDC before P 2 so Park doesn't crawl for 70 s!
+            if tr == "cdc" and was_crushed:
+                g_cmd = f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
+                self.send_raw(g_cmd)
+                with self.lock:
+                    self._vel_limit_crushed = False
             cmd = "P 2" if tr == "cdc" else "P2"
             tx_ok_any = False
             for i in range(3):
@@ -983,18 +1047,19 @@ class RigController:
                 with self.lock:
                     self.armed = False
                     self.detached_bench_mode = False
+                    self.park_ready_at = 0.0
                     if prev_state in ("LIFTING", "LIFTED", "PAUSED"):
                         self.power_state = prev_state
                 self.log_wire("ERR", "PARK TX FAILED (0/3 sent) — DISARMED; HIT PHYSICAL AC CUTOFF!")
                 self.broadcast_state()
                 raise RuntimeError("PARK TX FAILED — DISARMED! Verify transport or hit physical AC cutoff.")
             self.broadcast_state()
-            return {"ok": True, "power_state": "PARKED", "armed": self.armed}
+            return {"ok": True, "power_state": self.power_state, "armed": self.armed}
 
         if action == "pause":
             with self.lock:
-                if self.power_state == "LIFTING":
-                    raise ValueError("Cannot Freeze while P3 deadstop homing is in progress; click P2 Park or E-STOP instead.")
+                if self.power_state in ("LIFTING", "PARKING"):
+                    raise ValueError(f"Cannot Freeze while {self.power_state}; click P2 Park or E-STOP instead.")
                 self._tx_epoch += 1
                 self.wave["mode"] = "off"
                 self.streaming = False
@@ -1003,10 +1068,12 @@ class RigController:
                 if self.power_state == "LIFTED":
                     self.power_state = "PAUSED"
                     self._hold_current_output_position()
+                if tr == "cdc":
+                    self._vel_limit_crushed = True
             if tr == "cdc":
                 self.send_raw("P 1", flush_cdc=True)
             else:
-                self.log_wire("SYS", "PAUSED (motion stream frozen at current setpoint; P2 Park to retract)")
+                self.log_wire("SYS", "PAUSED (motion stream frozen — 150ms charge_pump holds zero velocity)")
             self.broadcast_state()
             return {"ok": True, "power_state": self.power_state, "armed": self.armed}
 
@@ -1015,6 +1082,12 @@ class RigController:
                 self.require_motion_armed("P3 Lift")
                 if self.cal_status["running"]:
                     raise PermissionError("Blocked P3 Lift: 36A Fibre calibration is currently running!")
+                # Firmware 0x08010364 sign bug: calling P 3 when pos > 1.2*target drives UPWARD into upper stop!
+                if self.transport != "sim" and self.power_state in ("LIFTING", "LIFTED", "PAUSED", "PARKING"):
+                    raise PermissionError(
+                        f"Blocked P3 Lift from {self.power_state}: Insecta 0.4.8-dev sign bug (0x08010364) drives UPWARD "
+                        "into the upper limit if P3 is called above center. Park (P2) and wait for PARKED first!"
+                    )
                 self._tx_epoch += 1
                 epoch = self._tx_epoch
                 self.wave["mode"] = "off"
@@ -1027,11 +1100,12 @@ class RigController:
                     self.power_state = "LIFTED"
                     self.lift_ready_at = 0.0
                 else:
+                    # Firmware P 3 takes 8.03 s (40% travel) to 8.94 s (100% travel) -> 10.0 s lockout!
                     self.power_state = "LIFTING"
-                    self.lift_ready_at = time.monotonic() + 6.0
-            # On USB CDC, push Tab 2 safe tuning before lifting so board never lifts with stale boot defaults!
+                    self.lift_ready_at = time.monotonic() + 10.0
+            # On USB CDC, ALWAYS send G 0 100 ... before P 3 (pins vel_limit=100 to avoid vdiv bug & restores after P 1)
             if tr == "cdc":
-                g_cmd = f"G 0 {t['vel_limit']} {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
+                g_cmd = f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
                 g_ok, _ = self.send_raw(g_cmd, require_epoch=epoch)
                 if not g_ok:
                     with self.lock:
@@ -1040,6 +1114,8 @@ class RigController:
                             self.lift_ready_at = 0.0
                     self.broadcast_state()
                     raise RuntimeError("P3 Lift aborted: CDC tuning TX failed or superseded")
+                with self.lock:
+                    self._vel_limit_crushed = False
             cmd = "P 3" if tr == "cdc" else "P3"
             ok, _ = self.send_raw(cmd, require_epoch=epoch)
             if not ok:
@@ -1063,7 +1139,13 @@ class RigController:
                 self._hold_current_output_position()
                 self.power_state = "LIFTED"
                 tr = self.transport
+                t = dict(self.tuning)
             if tr == "cdc":
+                # Restore config_.vel_limit crushed by P 1 before sending P 0!
+                g_cmd = f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
+                self.send_raw(g_cmd, require_epoch=epoch)
+                with self.lock:
+                    self._vel_limit_crushed = False
                 ok, _ = self.send_raw("P 0", require_epoch=epoch)
                 if not ok:
                     with self.lock:
@@ -1090,17 +1172,27 @@ class RigController:
         )
 
     def _step_slew_and_send(self, dt: float, quiet: bool = True) -> None:
+        now_tx = time.monotonic()
+        need_cdc_p0 = False
         with self.lock:
             if self.power_state != "LIFTED":
                 return
             if self.transport != "sim" and not self.armed:
                 return
-            # Single-writer rule: when FlyPT proxy is actively forwarding, proxy thread owns output_axes_u16 & TX!
             if self.proxy_running and self.proxy_forward:
                 return
             epoch = self._tx_epoch
             target = list(self.target_axes_u16) if self.axis_override else compute_ik(self.pose)["u16"]
-            dt_c = max(0.0, min(0.2, dt))
+            # Bound dt strictly by elapsed time since LAST wire A-frame (prevents stale last_stream 33x jumps!)
+            interval = 1.0 / max(15.0, min(60.0, float(self.stream_hz)))
+            if self._last_a_tx_ts > 0.0:
+                since_last = max(0.0, now_tx - self._last_a_tx_ts)
+                if self.transport == "cdc" and since_last > 0.12:
+                    need_cdc_p0 = True
+                dt_c = min(dt, since_last, interval * 1.5)
+            else:
+                dt_c = min(dt, interval)
+            dt_c = max(0.0, min(0.1, dt_c))
             max_step = self.max_slew_u16_per_sec * dt_c
             for i in range(6):
                 diff = float(target[i]) - self.output_axes_u16[i]
@@ -1111,10 +1203,13 @@ class RigController:
             axes = [max(0, min(65535, int(round(v)))) for v in self.output_axes_u16]
             tr = self.transport
             frame = self._build_udp_a_frame(axes) if tr in ("udp", "sim") else ""
+            self._last_a_tx_ts = now_tx
 
         if tr in ("udp", "sim"):
             self.send_raw(frame, expect_reply=False, quiet=quiet, require_epoch=epoch)
         elif tr == "cdc":
+            if need_cdc_p0:
+                self.send_raw("P 0", expect_reply=False, quiet=True, require_epoch=epoch)
             for idx, val in enumerate(axes, start=1):
                 ok, _ = self.send_raw(f"A {idx} {val}", expect_reply=False, quiet=quiet, require_epoch=epoch)
                 if not ok:
@@ -1130,8 +1225,11 @@ class RigController:
             lifted = self.power_state == "LIFTED"
             axes = [max(0, min(65535, int(round(v)))) for v in self.output_axes_u16]
             udp_frame = self._build_udp_a_frame(axes) if lifted and tr == "udp" else ""
+            if udp_frame:
+                self._last_a_tx_ts = time.monotonic()
         if tr == "cdc":
-            cmd = f"G 0 {t['vel_limit']} {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
+            # Pin G vel_limit to 100 on CDC due to Insecta 0x0802068a vdiv.f32 inversion bug!
+            cmd = f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
             self.send_raw(cmd, require_epoch=epoch)
         elif udp_frame:
             self.send_raw(udp_frame, quiet=False, require_epoch=epoch)
@@ -1146,6 +1244,8 @@ class RigController:
             lifted = self.power_state == "LIFTED"
             axes = [max(0, min(65535, int(round(v)))) for v in self.output_axes_u16]
             udp_frame = self._build_udp_a_frame(axes) if lifted and tr == "udp" else ""
+            if udp_frame:
+                self._last_a_tx_ts = time.monotonic()
         if tr == "cdc":
             self.send_raw(f"T 48 {tac['rpm']} 0 0 0", require_epoch=epoch)
             self.send_raw(f"E2 {tac['throttle']:.3f}", require_epoch=epoch)
@@ -1171,12 +1271,20 @@ class RigController:
                 with self.lock:
                     if self.power_state == "LIFTING" and now >= self.lift_ready_at:
                         self.power_state = "LIFTED"
-                        self.log_wire("SYS", "P3 Lift settling complete -> LIFTED (live motion unlocked)")
+                        self._last_a_tx_ts = now
+                        self.log_wire("SYS", "P3 Lift settling complete (10s) -> LIFTED (live motion unlocked)")
+                    elif self.power_state == "PARKING" and now >= self.park_ready_at:
+                        self.power_state = "PARKED"
+                        self.log_wire("SYS", "P2 Park descent complete -> PARKED")
 
-                    # Dead-Man Watchdog covers armed hardware (including PAUSED) AND active 36A Fibre calibration!
+                    # Dead-Man Watchdog covers armed hardware (including PAUSED & active bench moves) AND 36A calibration!
                     active_hw = (
                         (self.transport != "sim" and self.armed and (
-                            self.power_state in ("LIFTING", "LIFTED", "PAUSED") or self.proxy_forward or self.wave["mode"] != "off" or self.streaming
+                            self.power_state in ("LIFTING", "LIFTED", "PAUSED")
+                            or self.proxy_forward
+                            or self.wave["mode"] != "off"
+                            or self.streaming
+                            or now < self._bench_move_until
                         ))
                         or self.cal_status["running"]
                     )
@@ -1211,13 +1319,16 @@ class RigController:
                             else:
                                 self.wave["mode"] = "off"
                         should_stream = True
+                    elif not trip_watchdog and not proxy_owns_tx and self.power_state == "LIFTED" and self.transport != "sim" and self.armed:
+                        # Keep >= 15-20 Hz A keepalives running on armed LIFTED hardware so 150ms charge_pump never latches!
+                        should_stream = True
                     elif not trip_watchdog and not proxy_owns_tx and self.streaming and self.power_state == "LIFTED":
                         should_stream = True
-                    elif not trip_watchdog and not proxy_owns_tx and self.power_state == "LIFTED" and (self.transport == "sim" or self.armed):
+                    elif not trip_watchdog and not proxy_owns_tx and self.power_state == "LIFTED" and self.transport == "sim":
                         tgt = list(self.target_axes_u16) if self.axis_override else compute_ik(self.pose)["u16"]
                         if any(abs(tgt[i] - self.output_axes_u16[i]) > 2.0 for i in range(6)):
                             should_stream = True
-                    interval = 1.0 / max(5.0, min(60.0, float(self.stream_hz)))
+                    interval = 1.0 / max(15.0, min(60.0, float(self.stream_hz)))
 
                 if trip_watchdog:
                     self.log_wire("ERR", "DEAD-MAN WATCHDOG (>2.5s no browser heartbeat) -> E-STOP + DISARM!")
@@ -1225,8 +1336,12 @@ class RigController:
                         self.power_command("estop")
                     except Exception as exc:
                         self.log_wire("ERR", f"Watchdog E-STOP error: {exc}")
-                elif should_stream and (now - last_stream) >= interval:
-                    self._step_slew_and_send(now - last_stream, quiet=True)
+                elif should_stream:
+                    if (now - last_stream) >= interval:
+                        self._step_slew_and_send(now - last_stream, quiet=True)
+                        last_stream = now
+                else:
+                    # Keep last_stream fresh while idle/proxying so first move after handoff never leaps!
                     last_stream = now
 
                 if (now - last_sse) >= 0.08:
@@ -1336,7 +1451,7 @@ class RigController:
                                         lo = 0 if gk == "rpm_gain" else 10
                                         in_g = _finite_int(parts[9 + idx], lo, 100, gk) if len(parts) > (9 + idx) else t[gk]
                                         capped_g.append(max(lo, min(in_g, int(t[gk]))))
-                                    pinned_travel = max(10, min(100, int(t["travel"])))
+                                    pinned_travel = max(20, min(100, int(t["travel"])))
 
                                     # View-Only updates isolated preview ONLY — NEVER touches live targets!
                                     self.proxy_preview_axes_u16 = scaled
@@ -1344,7 +1459,8 @@ class RigController:
                                         fwd_epoch = self._tx_epoch
                                         self.axis_override = True
                                         self.target_axes_u16 = scaled
-                                        max_step = self.max_slew_u16_per_sec * dt_p
+                                        dt_eff = min(dt_p, max(0.0, now_p - self._last_a_tx_ts)) if self._last_a_tx_ts > 0.0 else min(dt_p, 0.05)
+                                        max_step = self.max_slew_u16_per_sec * dt_eff
                                         for i in range(6):
                                             diff = float(scaled[i]) - self.output_axes_u16[i]
                                             if abs(diff) <= max_step:
@@ -1352,6 +1468,7 @@ class RigController:
                                             else:
                                                 self.output_axes_u16[i] += math.copysign(max_step, diff)
                                         out_axes = [max(0, min(65535, int(round(v)))) for v in self.output_axes_u16]
+                                        self._last_a_tx_ts = now_p
                                         fwd_frame = (
                                             f"A {out_axes[0]} {out_axes[1]} {out_axes[2]} {out_axes[3]} {out_axes[4]} {out_axes[5]} "
                                             f"{rpm_in} {acc_in} {capped_g[0]} {capped_g[1]} {capped_g[2]} {capped_g[3]} {capped_g[4]} {pinned_travel}"
@@ -1532,8 +1649,8 @@ class RigController:
                 raise PermissionError(
                     "Blocked Calibration: Enable 'Detached Bench Mode' (Tab 1) first — calibration spins the motor shaft at 36A!"
                 )
-            if self.power_state in ("LIFTING", "LIFTED", "PAUSED"):
-                raise PermissionError("Blocked Calibration: Park the rig first before calibrating over USB Fibre.")
+            if self.power_state in ("LIFTING", "LIFTED", "PAUSED", "PARKING"):
+                raise PermissionError("Blocked Calibration: Wait until rig is fully PARKED before calibrating over USB Fibre.")
             if self.cal_status["running"]:
                 raise RuntimeError("Calibration already in progress")
             self._tx_epoch += 1
@@ -1618,7 +1735,14 @@ try:
         ax.config.startup_sensorless_control = False
         print("Enabled startup_encoder_index_search + startup_closed_loop_control.", flush=True)
     else:
-        print("Keeping startup_* = False (safe idle boot) until you inspect R/L/offset.", flush=True)
+        # Explicitly clear ALL startup flags so an already-configured board boots safely in IDLE!
+        ax.config.startup_motor_calibration = False
+        ax.config.startup_encoder_offset_calibration = False
+        ax.config.startup_encoder_index_search = False
+        ax.config.startup_closed_loop_control = False
+        ax.config.startup_sensorless_control = False
+        assert not ax.config.startup_closed_loop_control and not ax.config.startup_encoder_index_search
+        print("Cleared startup_* = False (verified safe idle boot) until you inspect R/L/offset.", flush=True)
     ax.requested_state = 1
     time.sleep(0.2)
     print("Saving configuration to NVM...", flush=True)
@@ -1973,26 +2097,32 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/pose":
+                # Validate ALL fields BEFORE mutating any state!
+                new_hz = _finite_float(body["stream_hz"], 15.0, 60.0, "stream_hz") if "stream_hz" in body else None
+                new_pose: dict[str, float] = {}
+                for k, (lo, hi) in POSE_LIMITS.items():
+                    if k in body:
+                        new_pose[k] = _finite_float(body[k], lo, hi, k)
+                want_stream = None
+                if "streaming" in body:
+                    if not isinstance(body["streaming"], bool):
+                        raise ValueError("streaming must be a boolean")
+                    want_stream = body["streaming"]
                 with RIG.lock:
-                    if RIG.transport != "sim" and RIG.power_state in ("LIFTING", "PAUSED"):
-                        raise PermissionError(f"Cannot modify pose while rig is {RIG.power_state} — wait for lift or park/resume first.")
+                    if RIG.transport != "sim" and RIG.power_state in ("LIFTING", "PAUSED", "PARKING"):
+                        raise PermissionError(f"Cannot modify pose while rig is {RIG.power_state} — wait for settle or park/resume first.")
                     if RIG.transport != "sim" and not RIG.armed and RIG.power_state == "LIFTED":
                         raise PermissionError("Hardware is DISARMED while lifted — park or arm before changing pose.")
-                    if "streaming" in body:
-                        want_stream = bool(body["streaming"])
-                        if want_stream:
-                            RIG.require_motion_armed("Continuous Streaming")
-                            if RIG.power_state != "LIFTED":
-                                raise ValueError("Rig must be LIFTED (P3 complete) before enabling streaming.")
+                    if want_stream is True:
+                        RIG.require_motion_armed("Continuous Streaming")
+                        if RIG.power_state != "LIFTED":
+                            raise ValueError("Rig must be LIFTED (P3 complete) before enabling streaming.")
+                    if want_stream is not None:
                         RIG.streaming = want_stream
-                    if "stream_hz" in body:
-                        RIG.stream_hz = _finite_float(body["stream_hz"], 5.0, 60.0, "stream_hz")
-                    pose_touched = False
-                    for k, (lo, hi) in POSE_LIMITS.items():
-                        if k in body:
-                            RIG.pose[k] = _finite_float(body[k], lo, hi, k)
-                            pose_touched = True
-                    if pose_touched:
+                    if new_hz is not None:
+                        RIG.stream_hz = new_hz
+                    if new_pose:
+                        RIG.pose.update(new_pose)
                         RIG.wave["mode"] = "off"
                         RIG.axis_override = False
                 RIG.broadcast_state()
@@ -2006,7 +2136,7 @@ class Handler(BaseHTTPRequestHandler):
                 clean_vals = [_finite_int(v, 0, 65535, f"axis[{i}]") for i, v in enumerate(vals)]
                 with RIG.lock:
                     RIG.require_bench_mode_if_hw("Direct Individual Axis Override")
-                    if RIG.transport != "sim" and RIG.power_state in ("LIFTING", "PAUSED"):
+                    if RIG.transport != "sim" and RIG.power_state in ("LIFTING", "PAUSED", "PARKING"):
                         raise PermissionError(f"Cannot modify raw axes while rig is {RIG.power_state}.")
                     RIG.wave["mode"] = "off"
                     RIG.axis_override = True
@@ -2016,35 +2146,41 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/tuning":
+                # Validate ALL fields BEFORE mutating any state!
+                updates: dict[str, int] = {}
+                for k in ("vel_limit", "accel", "gain", "response", "rpm_gain", "travel"):
+                    if k in body:
+                        lo = 0 if k == "rpm_gain" else (20 if k == "travel" else 10)
+                        updates[k] = _finite_int(body[k], lo, 100, k)
                 with RIG.lock:
-                    # Block changing travel scale while lifted on real hardware (prevents un-slewed +154 mm launch!)
-                    if "travel" in body and RIG.transport != "sim" and RIG.power_state in ("LIFTING", "LIFTED", "PAUSED"):
-                        new_tr = _finite_int(body["travel"], 10, 100, "travel")
-                        if new_tr != RIG.tuning["travel"]:
+                    if "travel" in updates and RIG.transport != "sim" and RIG.power_state in ("LIFTING", "LIFTED", "PAUSED", "PARKING"):
+                        if updates["travel"] != RIG.tuning["travel"]:
                             raise PermissionError(
-                                "Blocked Travel Scale change while lifted: changing travel scale instantaneously steps "
-                                "physical height! Park (P2) first before changing Travel Scale."
+                                "Blocked Travel Scale change while elevated/descending: changing travel scale instantaneously steps "
+                                "physical height! Wait until PARKED first."
                             )
-                    for k in ("vel_limit", "accel", "gain", "response", "rpm_gain", "travel"):
-                        if k in body:
-                            lo = 0 if k == "rpm_gain" else 10
-                            RIG.tuning[k] = _finite_int(body[k], lo, 100, k)
+                    RIG.tuning.update(updates)
                 RIG.push_tuning()
                 RIG.broadcast_state()
                 self._send_json({"ok": True})
                 return
 
             if path == "/api/tactile":
+                new_rpm = _finite_int(body["rpm"], 0, 18000, "rpm") if "rpm" in body else None
+                new_thr = _finite_float(body["throttle"], 0.0, 1.0, "throttle") if "throttle" in body else None
+                new_bumps = None
+                if "bumps" in body:
+                    bumps = body["bumps"]
+                    if not isinstance(bumps, list) or len(bumps) != 4:
+                        raise ValueError("bumps must be a list of exactly 4 numbers")
+                    new_bumps = [_finite_float(x, -10.0, 10.0, f"bump[{i}]") for i, x in enumerate(bumps)]
                 with RIG.lock:
-                    if "rpm" in body:
-                        RIG.tactile["rpm"] = _finite_int(body["rpm"], 0, 18000, "rpm")
-                    if "throttle" in body:
-                        RIG.tactile["throttle"] = _finite_float(body["throttle"], 0.0, 1.0, "throttle")
-                    if "bumps" in body:
-                        bumps = body["bumps"]
-                        if not isinstance(bumps, list) or len(bumps) != 4:
-                            raise ValueError("bumps must be a list of exactly 4 numbers")
-                        RIG.tactile["bumps"] = [_finite_float(x, -10.0, 10.0, f"bump[{i}]") for i, x in enumerate(bumps)]
+                    if new_rpm is not None:
+                        RIG.tactile["rpm"] = new_rpm
+                    if new_thr is not None:
+                        RIG.tactile["throttle"] = new_thr
+                    if new_bumps is not None:
+                        RIG.tactile["bumps"] = new_bumps
                 RIG.push_tactile()
                 RIG.broadcast_state()
                 self._send_json({"ok": True})
@@ -2052,12 +2188,14 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/test_move":
                 motor = _finite_int(body.get("motor", 0), 0, 1, "motor")
+                # Firmware 0x0802169c: pos is 16-bit (0..65535), speed is motor RPM (capped <= 3000 RPM)
                 pos = _finite_float(body.get("pos", 0.0), 0.0, 40000.0, "pos")
-                speed = _finite_float(body.get("speed", 1000.0), 100.0, 5000.0, "speed")
+                speed = _finite_float(body.get("speed", 500.0), 100.0, 3000.0, "speed")
                 with RIG.lock:
                     RIG.require_bench_mode_if_hw("Single-Motor x Move")
                     if RIG.transport == "udp":
                         raise PermissionError("Blocked 'x' over UDP: broadcast 'x' would move 3 boards simultaneously! Switch to USB CDC.")
+                    RIG._bench_move_until = time.monotonic() + 10.0
                     epoch = RIG._tx_epoch
                 ok, replies = RIG.send_raw(f"x {motor} {pos:.1f} {speed:.1f}", expect_reply=True, require_epoch=epoch)
                 RIG.broadcast_state()
@@ -2095,11 +2233,18 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/query":
                 cmd = _validate_ascii_line(str(body.get("cmd", "")))
+                lead = cmd[:1].upper()
                 with RIG.lock:
                     if cmd not in READONLY_QUERY_ALLOWLIST:
                         RIG.require_bench_mode_if_hw(f"Raw mutating command '{cmd}'")
-                        if cmd[:1].upper() == "P":
+                        if lead == "P":
                             raise PermissionError("Use the topbar Power buttons instead of raw 'P' commands so power state & lockout stay synced.")
+                        if lead == "A":
+                            raise PermissionError("Blocked raw 'A' command in console (bypasses power-state, slew-rate, and travel guards). Use Pose/Axis sliders.")
+                        if lead == "X" and RIG.transport == "udp":
+                            raise PermissionError("Blocked raw 'x' over UDP: broadcast 'x' would affect 3 boards at once!")
+                        if lead == "G" and RIG.transport != "sim" and RIG.power_state in ("LIFTING", "LIFTED", "PAUSED", "PARKING"):
+                            raise PermissionError("Blocked raw 'G' while rig is elevated/descending (bypasses Travel Scale & vdiv guards). Use Tab 2 when PARKED.")
                     epoch = None if cmd in READONLY_QUERY_ALLOWLIST else RIG._tx_epoch
                 ok, replies = RIG.send_raw(cmd, expect_reply=True, require_epoch=epoch)
                 RIG.broadcast_state()
