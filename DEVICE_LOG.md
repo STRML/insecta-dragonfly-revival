@@ -104,3 +104,20 @@ Chronological log of every live read, flash, config change, and test performed o
   - `C 8 0` -> `D1 T1001 0 4 4096 1 1 25 15 70 1.25 30 150 1 1 1 600` (field 13 = `1` -> `drive_id 121`, startup flags `1 1`)
   - `C 8 1` -> `D1 T1001 0 4 4096 1 1 25 15 70 1.25 30 150 1 1 1 600` (field 13 = `1` -> `drive_id 121`, startup flags `1 1`)
 - **Status:** **Board 3-4 (`drive_id = 121`) is 100% COMPLETE.** Ready to move USB to Board 5-6.
+
+### 00:01-00:15 EST (Dec 3) - Flashed, configured, & Axis-5-verified Board 5-6 (5 OF 6 AXES READY!)
+- **Pre-flash safety:** Connected to Board 5-6 (`0x0000207835843056`, `fw = 0.5.6`, `vbus = 21.190 V`), set both axes to `IDLE`, entered USB DFU mode.
+- **DFU flash:** First `dfu-util` pass hit a transient STM32 Sector-5 `ERASE_PAGE get_status` timeout (code 74); immediate retry erased 100%, flashed `build/insecta-0.4.8/insecta-0.4.8-unlocked-no-nvm.bin` (`185,856` bytes), and re-enumerated cleanly as `/dev/cu.usbmodem2078358430561` with zero motion.
+- **Unified config load (`build/configs/track-a-insecta-0.4.8/board56-axis5-calibrated.json`, `--safe-idle-boot --save`):**
+  - Set `drive_id = 122`, fixed `trav_upper_lim` from old `177000` -> **`140000`**, unified `vel_limit = 204800`, `Ilim = 70 A`, `brake_res = 0.47 Ohm`, `ov_trip = 25.92 V`.
+  - `axis0` (Axis 5, attached): restored Sector 11 calibration (`R = 0.03147 Ohm`, `L = 89.34 uH`, `offset = 4077`, `pre_calibrated = True`).
+  - `axis1` (Axis 6, detached actuator with `AS5047P` endcap off): kept `pre_calibrated = False`, `startup_* = False` (`IDLE`). Noted `axis1` `pos` drifted freely while `AS5047P` sat off the magnet on the floor (expected when magnetic field is absent).
+  - Post-reboot NVM readback (`user_config_loaded = True`, `vbus = 21.216 V`, `err = 0x0`).
+- **Index-search + closed-loop test (`--test-index axis0`):**
+  - `axis0` (Axis 5): `ENCODER_INDEX_SEARCH` succeeded (`err=0x0`, `ready=True`, `pos=-4.8` -> ~0.02 mm), `CLOSED_LOOP_CONTROL` (`state=8`, `err=0x0`).
+- **Final startup save & post-reboot CDC verification (`/dev/cu.usbmodem2078358430561`):**
+  - Enabled `startup_encoder_index_search = True` + `startup_closed_loop_control = True` on `axis0` (Axis 5) ONLY; kept `axis1` (Axis 6) `startup_* = False` (`IDLE`).
+  - `c8` -> `D1 T999 0 35700666019926`
+  - `C 8 0` -> `D1 T1001 0 4 4096 1 1 25 15 70 1.25 30 150 1 1 2 600` (field 13 = `2` -> `drive_id 122`, Axis 5 startup `1 1`)
+  - `C 8 1` -> `D1 T1001 0 4 4096 1 1 25 15 70 1.25 30 150 0 0 2 600` (field 13 = `2` -> `drive_id 122`, Axis 6 safely `0 0` / `IDLE`)
+- **Status:** **All 3 boards flashed & unified on Track A unlocked `0.4.8-dev` (`drive_id = 120 / 121 / 122`). 5 of 6 axes verified in closed-loop (`err = 0x0`).** Remaining work: clean/reflow & re-seat Axis 6's `AS5047P` endcap, hand-verify encoder counts, bench-calibrate Axis 6 on Board 5-6 (leave USB plugged into Board 5-6 for this!), insulate exposed UART4 splices, reattach Axis 6, and test Ethernet `P3`/`P2`.
