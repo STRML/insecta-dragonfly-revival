@@ -1,0 +1,336 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FLYPT_MOVER Version="3.5.3">
+  <MAIN>
+    <Location>152,425</Location>
+  </MAIN>
+  <SHARE>
+    <ShareUser></ShareUser>
+    <ShareName></ShareName>
+    <ShareDescription></ShareDescription>
+  </SHARE>
+  <OPTIONS>
+    <chkMinimize>False</chkMinimize>
+    <chkHighPrecision>False</chkHighPrecision>
+    <nudCalculationRate>2</nudCalculationRate>
+    <nudFilterTime>2</nudFilterTime>
+    <nudSourceTime>0</nudSourceTime>
+    <nudOutputTime>0</nudOutputTime>
+    <sourceHotKey>Alt+S</sourceHotKey>
+    <outputHotKey>Alt+O</outputHotKey>
+    <increaseRigGainHotKey>Alt+I</increaseRigGainHotKey>
+    <decreaseRigGainHotKey>Alt+D</decreaseRigGainHotKey>
+  </OPTIONS>
+  <SOURCE>
+    <Type>Mover.Sources.Calculated.Loop</Type>
+    <Name>SOURCE :: LOOP</Name>
+    <Location>234,234</Location>
+    <Size>660,550</Size>
+    <Visible>False</Visible>
+    <CONTROLS>
+      <NUDAmplitude>5.000</NUDAmplitude>
+      <NUDPhaseShift>0</NUDPhaseShift>
+      <NUDPeriod>100000</NUDPeriod>
+      <NUDVerticalShift>2.000</NUDVerticalShift>
+      <PNLOptions.NUDSway>0</PNLOptions.NUDSway>
+      <PNLOptions.NUDSurge>0</PNLOptions.NUDSurge>
+      <PNLOptions.NUDHeave>0</PNLOptions.NUDHeave>
+      <PNLOptions.AFCCalculationsFilter.txtFilterText>VALUE</PNLOptions.AFCCalculationsFilter.txtFilterText>
+      <AFCFilter.txtFilterText>VALUE</AFCFilter.txtFilterText>
+      <TXTUniqueName>5</TXTUniqueName>
+      <TXTName>SOURCE :: LOOP</TXTName>
+      <SHOptions.chkShowHide>True</SHOptions.chkShowHide>
+      <SHInputValues.chkShowHide>True</SHInputValues.chkShowHide>
+      <SHInputSelection.chkShowHide>True</SHInputSelection.chkShowHide>
+      <CHKAutoConnect>False</CHKAutoConnect>
+      <CHKTopMost>False</CHKTopMost>
+      <DDLType>Sine</DDLType>
+      <TVInputSelection>
+        <item>Yaw position (º)</item>
+        <item>Yaw speed (º/s)</item>
+        <item>Yaw acceleration (º/s²)</item>
+        <item>Roll position (º)</item>
+        <item>Roll speed (º/s)</item>
+        <item>Pitch position (º)</item>
+        <item>Pitch speed (º/s)</item>
+      </TVInputSelection>
+    </CONTROLS>
+  </SOURCE>
+  <SOURCE>
+    <Type>Mover.Sources.MMF.AssettoCorsa</Type>
+    <Name>SOURCE :: ASSETTO CORSA (MMF)</Name>
+    <Location>52,52</Location>
+    <Size>550,550</Size>
+    <Visible>False</Visible>
+    <CONTROLS>
+      <PNLOptions.NUDSway>0</PNLOptions.NUDSway>
+      <PNLOptions.NUDSurge>0</PNLOptions.NUDSurge>
+      <PNLOptions.NUDHeave>0</PNLOptions.NUDHeave>
+      <PNLOptions.AFCCalculationsFilter.txtFilterText>VALUE</PNLOptions.AFCCalculationsFilter.txtFilterText>
+      <TXTUniqueName>15</TXTUniqueName>
+      <TXTName>SOURCE :: ASSETTO CORSA (MMF)</TXTName>
+      <SHOptions.chkShowHide>True</SHOptions.chkShowHide>
+      <SHInputValues.chkShowHide>True</SHInputValues.chkShowHide>
+      <CHKAutoConnect>True</CHKAutoConnect>
+      <CHKTopMost>False</CHKTopMost>
+    </CONTROLS>
+  </SOURCE>
+  <POSE>
+    <Type>Mover.Poses.AdvancedPoseFromMotion</Type>
+    <Name>POSE :: FROM MOTION</Name>
+    <Location>26,26</Location>
+    <Size>1344,500</Size>
+    <Visible>False</Visible>
+    <CONTROLS>
+      <pnlSway.nudSwayOutGain>10</pnlSway.nudSwayOutGain>
+      <pnlSway.nudSwayInGain>5</pnlSway.nudSwayInGain>
+      <pnlSway.nudSwayRange>300</pnlSway.nudSwayRange>
+      <pnlSurge.nudSurgeOutGain>10</pnlSurge.nudSurgeOutGain>
+      <pnlSurge.nudSurgeInGain>5</pnlSurge.nudSurgeInGain>
+      <pnlSurge.nudSurgeRange>300</pnlSurge.nudSurgeRange>
+      <pnlHeave.nudHeaveOutGain>5</pnlHeave.nudHeaveOutGain>
+      <pnlHeave.nudHeaveInGain>2.5</pnlHeave.nudHeaveInGain>
+      <pnlHeave.nudHeaveRange>60</pnlHeave.nudHeaveRange>
+      <pnlYaw.nudYawOutGain>1</pnlYaw.nudYawOutGain>
+      <pnlYaw.nudYawInGain>1</pnlYaw.nudYawInGain>
+      <pnlYaw.nudYawRange>10</pnlYaw.nudYawRange>
+      <pnlRoll.nudRollOutGain>0.013</pnlRoll.nudRollOutGain>
+      <pnlRoll.nudRollInGain>1</pnlRoll.nudRollInGain>
+      <pnlRoll.nudRollRange>30.0</pnlRoll.nudRollRange>
+      <pnlPitch.nudPitchOutGain>0</pnlPitch.nudPitchOutGain>
+      <pnlPitch.nudPitchInGain>1</pnlPitch.nudPitchInGain>
+      <pnlPitch.nudPitchRange>30.0</pnlPitch.nudPitchRange>
+      <pnlRoll.nudSwayInRollOutGain>20</pnlRoll.nudSwayInRollOutGain>
+      <pnlPitch.nudSurgeInPitchOutGain>20</pnlPitch.nudSurgeInPitchOutGain>
+      <NUDYawCORX>0</NUDYawCORX>
+      <NUDYawCORY>0</NUDYawCORY>
+      <NUDRollCORX>0</NUDRollCORX>
+      <NUDRollCORZ>0</NUDRollCORZ>
+      <NUDPitchCORY>0</NUDPitchCORY>
+      <NUDPitchCORZ>0</NUDPitchCORZ>
+      <pnlPitch.afcSurgeInPitchFilter.txtFilterText>EMALP(EMAHP(VALUE;300.000);10000.000)</pnlPitch.afcSurgeInPitchFilter.txtFilterText>
+      <pnlPitch.afcPitchFilter.txtFilterText>VALUE</pnlPitch.afcPitchFilter.txtFilterText>
+      <pnlRoll.afcSwayInRollFilter.txtFilterText>EMALP(EMAHP(VALUE;300.000);10000.000)</pnlRoll.afcSwayInRollFilter.txtFilterText>
+      <pnlRoll.afcRollFilter.txtFilterText>VALUE</pnlRoll.afcRollFilter.txtFilterText>
+      <pnlYaw.afcYawFilter.txtFilterText>EMALP(EMAHP(VALUE;300);1500)</pnlYaw.afcYawFilter.txtFilterText>
+      <pnlHeave.afcHeaveFilter.txtFilterText>VALUE</pnlHeave.afcHeaveFilter.txtFilterText>
+      <pnlSurge.afcSurgeFilter.txtFilterText>EMALP(EMAHP(VALUE;300);1000)</pnlSurge.afcSurgeFilter.txtFilterText>
+      <pnlSway.afcSwayFilter.txtFilterText>EMALP(EMAHP(VALUE;300);1000)</pnlSway.afcSwayFilter.txtFilterText>
+      <TXTUniqueName>7</TXTUniqueName>
+      <TXTName>POSE :: FROM MOTION</TXTName>
+      <SHPoseValues.chkShowHide>True</SHPoseValues.chkShowHide>
+      <SHInputSelection.chkShowHide>True</SHInputSelection.chkShowHide>
+      <pnlPitch.chkMixSurgeInPitch>True</pnlPitch.chkMixSurgeInPitch>
+      <pnlPitch.chkPitchManual>False</pnlPitch.chkPitchManual>
+      <pnlRoll.chkMixSwayInRoll>True</pnlRoll.chkMixSwayInRoll>
+      <pnlRoll.chkRollManual>False</pnlRoll.chkRollManual>
+      <pnlYaw.chkYawManual>False</pnlYaw.chkYawManual>
+      <pnlHeave.chkHeaveManual>False</pnlHeave.chkHeaveManual>
+      <pnlSurge.chkSurgeManual>False</pnlSurge.chkSurgeManual>
+      <pnlSway.chkSwayManual>False</pnlSway.chkSwayManual>
+      <chkUseSimToolsOrder>True</chkUseSimToolsOrder>
+      <CHKTopMost>False</CHKTopMost>
+      <pnlPitch.ddlPitchValue>Pitch position (º)</pnlPitch.ddlPitchValue>
+      <pnlRoll.ddlRollValue>Roll position (º)</pnlRoll.ddlRollValue>
+      <pnlYaw.ddlYawValue>Yaw speed (º/s)</pnlYaw.ddlYawValue>
+      <pnlHeave.ddlHeaveValue>Vertical acceleration (m/s²)</pnlHeave.ddlHeaveValue>
+      <pnlSurge.ddlSurgeValue>Longitudinal acceleration (m/s²)</pnlSurge.ddlSurgeValue>
+      <pnlSway.ddlSwayValue>Lateral acceleration (m/s²)</pnlSway.ddlSwayValue>
+      <TVInputSelection>
+        <item>SOURCE :: ASSETTO CORSA (MMF)</item>
+      </TVInputSelection>
+      <pnlPitch.hsPitchInOut>0;0</pnlPitch.hsPitchInOut>
+      <pnlRoll.hsRollInOut>0;0</pnlRoll.hsRollInOut>
+      <pnlYaw.hsYawInOut>0;0</pnlYaw.hsYawInOut>
+      <pnlHeave.hsHeaveInOut>0;0</pnlHeave.hsHeaveInOut>
+      <pnlSurge.hsSurgeInOut>0;0</pnlSurge.hsSurgeInOut>
+      <pnlSway.hsSwayInOut>0;0</pnlSway.hsSwayInOut>
+    </CONTROLS>
+  </POSE>
+  <RIG>
+    <Type>Mover.Rigs.LinearHexapod</Type>
+    <Name>RIG :: LINEAR HEXAPOD</Name>
+    <Location>52,52</Location>
+    <Size>1352,608</Size>
+    <Visible>False</Visible>
+    <CONTROLS>
+      <PNLActuatorsOutput.nudDefault0>0</PNLActuatorsOutput.nudDefault0>
+      <NUDSwayLimit>9999</NUDSwayLimit>
+      <NUDSwayDrive>0</NUDSwayDrive>
+      <PNLActuatorsOutput.nudDefault1>0</PNLActuatorsOutput.nudDefault1>
+      <NUDSurgeLimit>9999</NUDSurgeLimit>
+      <NUDSurgeDrive>0</NUDSurgeDrive>
+      <PNLActuatorsOutput.nudDefault2>0</PNLActuatorsOutput.nudDefault2>
+      <NUDHeaveLimit>9999</NUDHeaveLimit>
+      <NUDHeaveDrive>0</NUDHeaveDrive>
+      <PNLActuatorsOutput.nudDefault3>0</PNLActuatorsOutput.nudDefault3>
+      <NUDYawLimit>180</NUDYawLimit>
+      <NUDYawDrive>0</NUDYawDrive>
+      <PNLActuatorsOutput.nudDefault4>0</PNLActuatorsOutput.nudDefault4>
+      <NUDRollLimit>180</NUDRollLimit>
+      <NUDRollDrive>0</NUDRollDrive>
+      <PNLActuatorsOutput.nudDefault5>0</PNLActuatorsOutput.nudDefault5>
+      <NUDPitchLimit>180</NUDPitchLimit>
+      <NUDPitchDrive>0</NUDPitchDrive>
+      <NUDGain>1</NUDGain>
+      <NUDActuatorsBitOutput>16</NUDActuatorsBitOutput>
+      <NUDScale>1</NUDScale>
+      <NUDCORX>0</NUDCORX>
+      <NUDCORY>0</NUDCORY>
+      <NUDCORZ>0</NUDCORZ>
+      <NUDRigL1>1030</NUDRigL1>
+      <NUDRigL2>125</NUDRigL2>
+      <NUDRigL3>125</NUDRigL3>
+      <NUDRigL4>1030</NUDRigL4>
+      <NUDRange>200</NUDRange>
+      <NUDMiddle>1025</NUDMiddle>
+      <NUDSingularityAngle>30.0</NUDSingularityAngle>
+      <NUDSpeedBits>8</NUDSpeedBits>
+      <NUDMaximumSpeed>127</NUDMaximumSpeed>
+      <NUDP>1</NUDP>
+      <NUDI>0</NUDI>
+      <NUDD>0</NUDD>
+      <PNLActuatorsOutput.txtKey0>Axis2a</PNLActuatorsOutput.txtKey0>
+      <PNLActuatorsOutput.txtSpeedKey0>Speed1a</PNLActuatorsOutput.txtSpeedKey0>
+      <PNLActuatorsOutput.txtKey1>Axis3a</PNLActuatorsOutput.txtKey1>
+      <PNLActuatorsOutput.txtSpeedKey1>Speed2a</PNLActuatorsOutput.txtSpeedKey1>
+      <PNLActuatorsOutput.txtKey2>Axis4a</PNLActuatorsOutput.txtKey2>
+      <PNLActuatorsOutput.txtSpeedKey2>Speed3a</PNLActuatorsOutput.txtSpeedKey2>
+      <PNLActuatorsOutput.txtKey3>Axis5a</PNLActuatorsOutput.txtKey3>
+      <PNLActuatorsOutput.txtSpeedKey3>Speed4a</PNLActuatorsOutput.txtSpeedKey3>
+      <PNLActuatorsOutput.txtKey4>Axis6a</PNLActuatorsOutput.txtKey4>
+      <PNLActuatorsOutput.txtSpeedKey4>Speed5a</PNLActuatorsOutput.txtSpeedKey4>
+      <PNLActuatorsOutput.txtKey5>Axis1a</PNLActuatorsOutput.txtKey5>
+      <PNLActuatorsOutput.txtSpeedKey5>Speed6a</PNLActuatorsOutput.txtSpeedKey5>
+      <AFCActuatorsFilter.txtFilterText>VALUE</AFCActuatorsFilter.txtFilterText>
+      <AFCLinearDOFFilter.txtFilterText>VALUE</AFCLinearDOFFilter.txtFilterText>
+      <AFCRotationDOFFilter.txtFilterText>VALUE</AFCRotationDOFFilter.txtFilterText>
+      <TXTUniqueName>8</TXTUniqueName>
+      <TXTPitchKey>PPosePitch</TXTPitchKey>
+      <TXTRollKey>PPoseRoll</TXTRollKey>
+      <TXTYawKey>PPoseYaw</TXTYawKey>
+      <TXTHeaveKey>PPoseHeave</TXTHeaveKey>
+      <TXTSurgeKey>PPoseSurge</TXTSurgeKey>
+      <TXTSwayKey>PPoseSway</TXTSwayKey>
+      <TXTName>RIG :: LINEAR HEXAPOD</TXTName>
+      <SHInputSelection.chkShowHide>True</SHInputSelection.chkShowHide>
+      <SHActuators.chkShowHide>True</SHActuators.chkShowHide>
+      <CHKAutoGain>False</CHKAutoGain>
+      <CHKCalculateSpeed>False</CHKCalculateSpeed>
+      <CHKScaleAroundZero>False</CHKScaleAroundZero>
+      <CHKStayLastPossible>False</CHKStayLastPossible>
+      <CHKTopMost>False</CHKTopMost>
+      <TVInputSelection>
+        <item>POSE :: FROM MOTION</item>
+      </TVInputSelection>
+      <PNLActuatorsOutput.slider0>0;0</PNLActuatorsOutput.slider0>
+      <PNLActuatorsOutput.slider1>0;0</PNLActuatorsOutput.slider1>
+      <PNLActuatorsOutput.slider2>0;0</PNLActuatorsOutput.slider2>
+      <PNLActuatorsOutput.slider3>0;0</PNLActuatorsOutput.slider3>
+      <PNLActuatorsOutput.slider4>0;0</PNLActuatorsOutput.slider4>
+      <PNLActuatorsOutput.slider5>0;0</PNLActuatorsOutput.slider5>
+    </CONTROLS>
+  </RIG>
+  <OUTPUT>
+    <Type>Mover.Outputs.Serial</Type>
+    <Name>OUTPUT :: SERIAL</Name>
+    <Location>46,575</Location>
+    <Size>870,420</Size>
+    <Visible>False</Visible>
+    <CONTROLS>
+      <NUDInterval>10</NUDInterval>
+      <NUDStartTime>5000</NUDStartTime>
+      <NUDStopTime>1000</NUDStopTime>
+      <TXTStopString>P2&lt;13&gt;</TXTStopString>
+      <TXTSendString>A 30767 30767 32767 32767 32767 32767 0 0 100 100 100 100 100 100&lt;13&gt;</TXTSendString>
+      <TXTStartString>P3&lt;13&gt;</TXTStartString>
+      <TXTUniqueName>9</TXTUniqueName>
+      <TXTInputString></TXTInputString>
+      <TXTName>OUTPUT :: SERIAL</TXTName>
+      <SHDebug.chkShowHide>True</SHDebug.chkShowHide>
+      <SHInputSelection.chkShowHide>True</SHInputSelection.chkShowHide>
+      <CHKAutoConnect>False</CHKAutoConnect>
+      <CHKTopMost>False</CHKTopMost>
+      <DDLParity>None</DDLParity>
+      <DDLStopBits>1</DDLStopBits>
+      <DDLDataBits>8</DDLDataBits>
+      <DDLBaudRate>460800</DDLBaudRate>
+      <DDLPort></DDLPort>
+      <DDLTypeOfOutput>Decimal</DDLTypeOfOutput>
+      <TVInputSelection />
+    </CONTROLS>
+  </OUTPUT>
+  <OUTPUT>
+    <Type>Mover.Outputs.UDP</Type>
+    <Name>OUTPUT :: UDP</Name>
+    <Location>131,506</Location>
+    <Size>870,421</Size>
+    <Visible>False</Visible>
+    <CONTROLS>
+      <NUDInterval>5</NUDInterval>
+      <NUDStartTime>5000</NUDStartTime>
+      <NUDStopTime>0</NUDStopTime>
+      <NUDPort>20108</NUDPort>
+      <NUDIP1>255</NUDIP1>
+      <NUDIP2>255</NUDIP2>
+      <NUDIP3>255</NUDIP3>
+      <NUDIP4>255</NUDIP4>
+      <NUDInPort>10001</NUDInPort>
+      <TXTStopString>P2&lt;13&gt;</TXTStopString>
+      <TXTSendString>A &lt;Axis1a&gt; &lt;Axis2a&gt; &lt;Axis3a&gt; &lt;Axis4a&gt; &lt;Axis5a&gt; &lt;Axis6a&gt; 0 0 50 50 50 50 0 50&lt;13&gt;</TXTSendString>
+      <TXTStartString>P3&lt;13&gt;</TXTStartString>
+      <TXTUniqueName>13</TXTUniqueName>
+      <TXTInputString></TXTInputString>
+      <TXTName>OUTPUT :: UDP</TXTName>
+      <SHDebug.chkShowHide>True</SHDebug.chkShowHide>
+      <SHInputSelection.chkShowHide>True</SHInputSelection.chkShowHide>
+      <CHKAutoConnect>False</CHKAutoConnect>
+      <CHKReceive>False</CHKReceive>
+      <CHKTopMost>False</CHKTopMost>
+      <DDLTypeOfOutput>Decimal</DDLTypeOfOutput>
+      <TVInputSelection />
+    </CONTROLS>
+  </OUTPUT>
+  <VIEWER_3D>
+    <Type>Mover.Viewers.View3D</Type>
+    <Name>3D VIEWER</Name>
+    <Location>104,104</Location>
+    <Size>400,400</Size>
+    <Visible>True</Visible>
+    <CONTROLS>
+      <NUDDistance>3000</NUDDistance>
+      <NUDZRotation>-4</NUDZRotation>
+      <NUDXRotation>47</NUDXRotation>
+      <TXTUniqueName>12</TXTUniqueName>
+      <TXTName>3D VIEWER</TXTName>
+      <CHKTopMost>False</CHKTopMost>
+      <DDLProjection>Perspective</DDLProjection>
+      <ddlRigs>RIG :: LINEAR HEXAPOD</ddlRigs>
+    </CONTROLS>
+  </VIEWER_3D>
+  <VIEWER_GRAPHIC>
+    <Type>Mover.Viewers.ViewGraphics</Type>
+    <Name>GRAPHICS VIEWER</Name>
+    <Location>318,219</Location>
+    <Size>882,626</Size>
+    <Visible>False</Visible>
+    <CONTROLS>
+      <nudVScale>100.000</nudVScale>
+      <nudHScale>10.00</nudHScale>
+      <TXTUniqueName>11</TXTUniqueName>
+      <TXTName>GRAPHICS VIEWER</TXTName>
+      <shInputSelection.chkShowHide>True</shInputSelection.chkShowHide>
+      <CHKTopMost>False</CHKTopMost>
+      <tvInputSelection />
+    </CONTROLS>
+  </VIEWER_GRAPHIC>
+  <Z_ORDER>
+    <item>15</item>
+    <item>5</item>
+    <item>7</item>
+    <item>8</item>
+    <item>9</item>
+    <item>11</item>
+    <item>12</item>
+    <item>13</item>
+  </Z_ORDER>
+</FLYPT_MOVER>

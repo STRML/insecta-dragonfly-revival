@@ -14,6 +14,7 @@ Structured, leaf-noded technical archive for this **Insecta Tech Dragonfly** 6-D
 - [actuators-and-motors.md](./hardware/actuators-and-motors.md) — Direct-drive 15 mm-pitch ballscrew actuators, 4 pole-pair BLDC motors, 4096 CPR encoders, and 2020 planned vs. shipped design
 - [electronics-and-power.md](./hardware/electronics-and-power.md) — Central electronics bay (`photos/05..11*.jpg`), custom toroidal PSU + rectifier banks, 3× `ODrive v3.6 24V`, brake resistors, `USR-TCP232-T2` bridge, and axis wiring map
 - [board-inventory-and-configs.md](./hardware/board-inventory-and-configs.md) — Side-by-side audit of Boards 1–2, 3–4, and 5–6 (including recovered Sector 11 NVM) and forensic root causes of actuator lag and uneven lifting
+- [e-stop-design.md](./hardware/e-stop-design.md) — Fail-safe hardware E-stop design (reusing a Fanatec Podium Kill Switch via 24V DC AC contactor vs. inline mains E-stop box, plus why never to break the DC bus)
 
 ## Firmware & Protocols
 - [insecta-odrive-0.4.8-analysis.md](./firmware/insecta-odrive-0.4.8-analysis.md) — Complete reverse engineering of `odrive/firmware-axis-56.bin` (ODrive `0.4.8-dev`, 460800 baud UART4, custom controller structs, recovered Axis 5–6 NVM)

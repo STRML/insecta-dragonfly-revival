@@ -1,0 +1,301 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Dragonfly Mission Control — Insecta 0.4.8-dev</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">DF</div>
+      <div>
+        <h1>Dragonfly Mission Control</h1>
+        <div class="sub">Insecta 0.4.8-dev &middot; 3x ODrive v3.6-24V &middot; 15 mm Pitch</div>
+      </div>
+    </div>
+
+    <div class="status-pills">
+      <div id="pillConn" class="pill"><span class="dot"></span><span id="pillConnText">SSE...</span></div>
+      <div id="pillTransport" class="pill"><span class="dot"></span><span id="pillTransportText">SIM</span></div>
+      <div id="pillPower" class="pill warn"><span class="dot"></span><span id="pillPowerText">PARKED</span></div>
+    </div>
+
+    <div class="power-controls">
+      <button class="btn btn-lift" id="btnLift" title="Send P3 (Lift to center)">P3 Lift <span class="kbd">L</span></button>
+      <button class="btn btn-park" id="btnPark" title="Send P2 (Smooth retract to park)">P2 Park <span class="kbd">P</span></button>
+      <button class="btn" id="btnPause" title="Send P1 (Freeze motion)">P1 Freeze</button>
+      <button class="btn" id="btnResume" title="Send P0 (Resume motion)">P0</button>
+      <button class="btn btn-estop" id="btnEstop" title="Immediate stop &amp; park (Space / Esc)">E-STOP <span class="kbd">Space</span></button>
+      <button class="btn btn-sm" id="btnHelp" title="Keyboard shortcuts">?</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <!-- Left Column: Live 3D Stewart Platform + 6-Axis Bars -->
+    <section class="panel">
+      <div class="panel-head">
+        <h2>3D Stewart Platform Telemetry</h2>
+        <div class="row-inline">
+          <button class="btn btn-sm" id="btnResetCam">Reset View</button>
+          <button class="btn btn-sm" id="btnZeroPose">Zero Pose <span class="kbd">Z</span></button>
+        </div>
+      </div>
+
+      <div class="viewport-wrap">
+        <canvas id="hexCanvas" width="840" height="390"></canvas>
+        <div class="viewport-hud" id="hudText">
+          <span>Drag to orbit &middot; Wheel to zoom</span>
+          <span id="hudPose">Surge 0 · Sway 0 · Heave 0 mm | Roll 0 · Pitch 0 · Yaw 0 deg</span>
+        </div>
+        <div id="clampBanner" class="clamp-banner">STROKE CLAMPED</div>
+        <div class="viewport-legend">
+          <span><i class="swatch" style="background:var(--b12)"></i>Bd 1-2 (ID 120)</span>
+          <span><i class="swatch" style="background:var(--b34)"></i>Bd 3-4 (ID 121)</span>
+          <span><i class="swatch" style="background:var(--b56)"></i>Bd 5-6 (ID 122)</span>
+        </div>
+      </div>
+
+      <div class="axes-grid" id="axesGrid"></div>
+    </section>
+
+    <!-- Right Column: Tabbed Control & Calibration Console -->
+    <section class="panel">
+      <nav class="tabs" id="tabBar">
+        <button class="tab active" data-tab="pose">1. Pose &amp; Waves</button>
+        <button class="tab" data-tab="tuning">2. Insecta Tuning</button>
+        <button class="tab" data-tab="calibrate">3. Calibrate &amp; Spin</button>
+        <button class="tab" data-tab="transport">4. Transport &amp; FlyPT</button>
+        <button class="tab" data-tab="console">5. Wire &amp; Config</button>
+      </nav>
+
+      <!-- TAB 1: POSE & WAVES -->
+      <div class="tab-pane active" id="tab-pose">
+        <div class="row-inline" style="justify-content:space-between; margin-bottom:10px;">
+          <div class="section-label" style="margin:0;">6-DOF Platform Pose (Inverse Kinematics)</div>
+          <label class="row-inline" style="font-size:12px; cursor:pointer;">
+            <input type="checkbox" id="chkStream"> Stream <span id="lblHz">20</span> Hz
+          </label>
+        </div>
+
+        <div class="slider-grid" id="poseSliders"></div>
+
+        <div class="section-label">Test Wave Generator (Auto-Stops on E-Stop or Tab Hide)</div>
+        <div class="row-inline" style="margin-bottom:10px;">
+          <button class="btn btn-sm wave-btn" data-wave="off">Off</button>
+          <button class="btn btn-sm wave-btn" data-wave="heave_sine">Heave Sine</button>
+          <button class="btn btn-sm wave-btn" data-wave="roll_rock">Roll Rock</button>
+          <button class="btn btn-sm wave-btn" data-wave="pitch_nod">Pitch Nod</button>
+          <button class="btn btn-sm wave-btn" data-wave="circle_orbit">Circle Orbit</button>
+          <button class="btn btn-sm wave-btn" data-wave="axis_sweep">Axis 1-6 Sweep</button>
+        </div>
+        <div class="slider-grid">
+          <div class="control-row">
+            <div class="control-head"><label for="waveAmp">Wave Amplitude</label><span class="readout" id="valWaveAmp">35%</span></div>
+            <input type="range" id="waveAmp" min="5" max="100" value="35">
+          </div>
+          <div class="control-row">
+            <div class="control-head"><label for="waveFreq">Wave Frequency</label><span class="readout" id="valWaveFreq">0.35 Hz</span></div>
+            <input type="range" id="waveFreq" min="5" max="120" value="35">
+          </div>
+        </div>
+
+        <div class="section-label">Direct Individual Axis Override (A 1..6, 0-65535)</div>
+        <div class="slider-grid" id="axisSliders"></div>
+      </div>
+
+      <!-- TAB 2: INSECTA TUNING & TACTILE -->
+      <div class="tab-pane" id="tab-tuning">
+        <div class="row-inline" style="justify-content:space-between; margin-bottom:8px;">
+          <div class="section-label" style="margin:0;">Live G-Frame Gains (Firmware 0x0802060c)</div>
+          <div class="row-inline">
+            <button class="btn btn-sm" id="btnTuneSafe">50% Safe Starter</button>
+            <button class="btn btn-sm" id="btnTuneFull">100% Full</button>
+          </div>
+        </div>
+        <div class="slider-grid" id="tuningSliders"></div>
+
+        <div class="section-label">Engine Tactile (T 48 RPM &middot; E2 Throttle &middot; T 100 4-Corner Bumps)</div>
+        <div class="slider-grid">
+          <div class="control-row">
+            <div class="control-head"><label for="tacRpm">Engine RPM (T 48)</label><span class="readout" id="valTacRpm">0 RPM</span></div>
+            <input type="range" id="tacRpm" min="0" max="12000" step="100" value="0">
+          </div>
+          <div class="control-row">
+            <div class="control-head"><label for="tacThrottle">Throttle (E2)</label><span class="readout" id="valTacThrottle">0%</span></div>
+            <input type="range" id="tacThrottle" min="0" max="100" value="0">
+          </div>
+          <div class="control-row">
+            <div class="control-head"><label for="bump0">Bump FL (T 100 #1)</label><span class="readout" id="valBump0">0.0</span></div>
+            <input type="range" id="bump0" min="-100" max="100" value="0">
+          </div>
+          <div class="control-row">
+            <div class="control-head"><label for="bump1">Bump FR (T 100 #2)</label><span class="readout" id="valBump1">0.0</span></div>
+            <input type="range" id="bump1" min="-100" max="100" value="0">
+          </div>
+          <div class="control-row">
+            <div class="control-head"><label for="bump2">Bump RL (T 100 #3)</label><span class="readout" id="valBump2">0.0</span></div>
+            <input type="range" id="bump2" min="-100" max="100" value="0">
+          </div>
+          <div class="control-row">
+            <div class="control-head"><label for="bump3">Bump RR (T 100 #4)</label><span class="readout" id="valBump3">0.0</span></div>
+            <input type="range" id="bump3" min="-100" max="100" value="0">
+          </div>
+        </div>
+
+        <div class="section-label">Direct Single-Motor Bench Move (x &lt;motor&gt; &lt;pos&gt; &lt;speed&gt;)</div>
+        <div class="row-inline">
+          <select id="xMotor">
+            <option value="0">Motor 0 (axis0: 1/3/5)</option>
+            <option value="1">Motor 1 (axis1: 2/4/6)</option>
+          </select>
+          <input type="number" id="xPos" value="4096" min="0" max="140000" step="500" style="width:110px" title="Target counts (4096 = 15 mm)">
+          <input type="number" id="xSpeed" value="2000" min="100" max="20000" step="100" style="width:95px" title="Speed (counts/s)">
+          <button class="btn btn-sm btn-primary" id="btnSendX">Send x Move</button>
+        </div>
+      </div>
+
+      <!-- TAB 3: CALIBRATE & HAND-SPIN ENCODER -->
+      <div class="tab-pane" id="tab-calibrate">
+        <div class="section-label">Step 1: Live Hand-Spin AS5047P Encoder Test (IDLE, Zero Torque)</div>
+        <div class="row-inline">
+          <select id="calBoard">
+            <option value="56" selected>Board 5-6 (0x207835843056)</option>
+            <option value="34">Board 3-4 (0x207c35853056)</option>
+            <option value="12">Board 1-2 (0x205135853056)</option>
+          </select>
+          <select id="calAxis">
+            <option value="axis1" selected>axis1 (Axis 6 / 4 / 2)</option>
+            <option value="axis0">axis0 (Axis 5 / 3 / 1)</option>
+          </select>
+          <button class="btn btn-primary btn-sm" id="btnSpinStart">Start Spin Monitor</button>
+          <button class="btn btn-sm" id="btnSpinStop">Stop</button>
+        </div>
+
+        <div class="spin-gauge">
+          <canvas id="spinDial" width="130" height="130"></canvas>
+          <div class="spin-metrics">
+            <div class="metric-box"><div class="k">Shadow Count</div><div class="v" id="spCount">—</div></div>
+            <div class="metric-box"><div class="k">Revs (4096 CPR)</div><div class="v" id="spRevs">—</div></div>
+            <div class="metric-box"><div class="k">Index Found</div><div class="v" id="spIdx">—</div></div>
+            <div class="metric-box"><div class="k">Encoder Err / Vbus</div><div class="v" id="spErr">—</div></div>
+          </div>
+        </div>
+
+        <div class="section-label">Step 2: Guided Horizontal Bench Calibration (Fixes 2021 PDF Typo)</div>
+        <div class="safety-box">
+          <label>
+            <input type="checkbox" id="chkCalSafe">
+            <span><strong>Safety check:</strong> Actuator is mechanically <strong>detached</strong> from the upper platform, lying <strong>horizontal</strong> on the floor, extended &ge; 10 cm, and the red <code>AS5047P</code> endcap is bolted on squarely (verified smooth 4096 CPR above).</span>
+          </label>
+        </div>
+        <div class="row-inline" style="margin-bottom:8px;">
+          <label class="row-inline" style="font-size:12px;">
+            <input type="checkbox" id="chkCalStartup" checked> Enable startup index-search + closed-loop after pass
+          </label>
+          <button class="btn btn-lift btn-sm" id="btnRunCal">Run Full Calibration &amp; Save</button>
+        </div>
+        <div class="console" id="calLog" style="height:130px;">Ready for Axis 6 bench calibration.</div>
+      </div>
+
+      <!-- TAB 4: TRANSPORT & FLYPT PROXY -->
+      <div class="tab-pane" id="tab-transport">
+        <div class="section-label">Hardware Transport</div>
+        <div class="field-grid" style="margin-bottom:10px;">
+          <div class="field">
+            <label for="trMode">Mode</label>
+            <select id="trMode">
+              <option value="sim">Simulation / Dry-Run (No Hardware)</option>
+              <option value="udp">Ethernet UDP Broadcast (All 3 Boards, Port 20108)</option>
+              <option value="cdc">Direct USB CDC Serial (Single Board)</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="trCdcPort">USB CDC Port (for CDC mode)</label>
+            <select id="trCdcPort"><option value="">Auto-detect /dev/cu.usbmodem*</option></select>
+          </div>
+          <div class="field">
+            <label for="trUdpIp">UDP Target IP</label>
+            <input type="text" id="trUdpIp" value="255.255.255.255">
+          </div>
+          <div class="field">
+            <label for="trUdpBind">Local Bind Interface (en6 / 0.0.0.0)</label>
+            <select id="trUdpBind"><option value="0.0.0.0">0.0.0.0 (All interfaces)</option></select>
+          </div>
+        </div>
+        <div class="row-inline" style="margin-bottom:14px;">
+          <button class="btn btn-primary btn-sm" id="btnApplyTransport">Apply Transport</button>
+          <button class="btn btn-sm" id="btnRefreshHw">Rescan USB / Interfaces</button>
+        </div>
+
+        <div class="section-label">FlyPT Mover (Win11 VM) UDP Safety Proxy</div>
+        <p style="margin:0 0 8px; color:var(--muted); font-size:12px;">
+          Point FlyPT Mover in Win11 Parallels at your Mac host IP (e.g. <code>10.211.55.2</code>) on the listen port below. Mission Control visualizes incoming poses in 3D, clamps travel, and relays to the rig with instant <code>Space</code> E-stop override.
+        </p>
+        <div class="field-grid" style="margin-bottom:10px;">
+          <div class="field">
+            <label for="pxPort">Listen UDP Port</label>
+            <input type="number" id="pxPort" value="20109">
+          </div>
+          <div class="field">
+            <label for="pxScale">Travel Clamp Scale (<span id="valPxScale">50%</span>)</label>
+            <input type="range" id="pxScale" min="10" max="100" value="50">
+          </div>
+        </div>
+        <div class="row-inline" style="margin-bottom:8px;">
+          <label class="row-inline" style="font-size:12px;">
+            <input type="checkbox" id="chkPxForward"> Forward frames live to active transport
+          </label>
+          <button class="btn btn-primary btn-sm" id="btnProxyStart">Start Proxy</button>
+          <button class="btn btn-sm" id="btnProxyStop">Stop Proxy</button>
+        </div>
+        <div class="metric-box" style="font-family:var(--mono); font-size:11px;" id="pxStats">Proxy stopped.</div>
+
+        <div class="section-label">Presets &amp; State</div>
+        <div class="row-inline">
+          <button class="btn btn-sm" id="btnExport">Export Preset JSON</button>
+          <button class="btn btn-sm" id="btnImport">Import Preset JSON</button>
+          <input type="file" id="fileImport" accept=".json" style="display:none">
+        </div>
+      </div>
+
+      <!-- TAB 5: WIRE CONSOLE & C8 CONFIG -->
+      <div class="tab-pane" id="tab-console">
+        <div class="section-label">Insecta Firmware Readback Queries</div>
+        <div class="row-inline" style="margin-bottom:8px;">
+          <button class="btn btn-sm btn-primary" data-query="c8">c8 (Serial)</button>
+          <button class="btn btn-sm" data-query="C 8 0">C 8 0 (Axis 0 Cfg)</button>
+          <button class="btn btn-sm" data-query="C 8 1">C 8 1 (Axis 1 Cfg)</button>
+          <button class="btn btn-sm" data-query="C 7 0">C 7 0 (Status 0)</button>
+          <button class="btn btn-sm" data-query="C 7 1">C 7 1 (Status 1)</button>
+        </div>
+
+        <div class="kv-grid" id="decodedCfg"></div>
+
+        <div class="section-label">Raw ASCII Command &amp; Wire Log</div>
+        <div class="row-inline" style="margin-bottom:8px;">
+          <input type="text" id="rawCmd" placeholder="e.g. c8, C 8 0, G 0 50 50 50 50 0 50" style="flex:1" dir="auto">
+          <button class="btn btn-sm btn-primary" id="btnSendRaw">Send</button>
+        </div>
+        <div class="console" id="wireLog"></div>
+      </div>
+    </section>
+  </main>
+
+  <div class="hint-foot">Press <span class="kbd">?</span> for keyboard shortcuts &middot; <span class="kbd">Space</span> / <span class="kbd">Esc</span> triggers instant E-Stop</div>
+
+  <!-- Shortcut Cheat Sheet Modal -->
+  <div class="modal-backdrop" id="helpModal">
+    <div class="modal">
+      <h3>Keyboard Shortcuts</h3>
+      <div class="shortcut-list" id="shortcutList"></div>
+      <div class="row-inline" style="justify-content:flex-end;">
+        <button class="btn btn-sm" id="btnCloseHelp">Close <span class="kbd">Esc</span></button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

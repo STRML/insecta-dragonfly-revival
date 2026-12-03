@@ -1,6 +1,8 @@
 # OS & editor artifacts
 .DS_Store
 ~$*
+__pycache__/
+*.pyc
 
 # Local private notes & raw unstripped media (public EXIF-stripped JPEGs live in photos/)
 /private/
