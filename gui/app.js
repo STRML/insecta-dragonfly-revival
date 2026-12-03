@@ -1,8 +1,7 @@
-/* Dragonfly Mission Control — Hardened 3D Hexapod + Insecta 0.4.8-dev Console */
+/* Dragonfly Mission Control — Round-3 Hardened 3D Hexapod + Insecta 0.4.8-dev Console */
 (() => {
   "use strict";
 
-  const STORAGE_KEY = "dragonfly_mc_state_v1";
   const LAYOUT_KEY = "dragonfly_layout_v1";
   const CSRF_TOKEN = document.querySelector('meta[name="df-token"]')?.content || "";
   const BOARD_COLORS = ["#eab308", "#eab308", "#3b82f6", "#3b82f6", "#d97706", "#d97706"];
@@ -15,9 +14,47 @@
   let camZoom = 1.0;
   let dragging = false;
   let lastMouse = { x: 0, y: 0 };
-  let initialSynced = false;
+  let sessionExpired = false;
+
+  // Track last-seen server values for Tab 4 inputs so 80ms SSE ticks NEVER clobber user edits
+  const lastSrv = {
+    transport: null,
+    udp_target_ip: null,
+    udp_bind_ip: null,
+    cdc_port: null,
+    px_port: null,
+    px_scale: null,
+    px_forward: null,
+  };
 
   const $ = (id) => document.getElementById(id);
+
+  // -------------------------------------------------------------------------
+  // Non-Blocking Async Confirmation Modal (keeps heartbeats & Space E-Stop alive!)
+  // -------------------------------------------------------------------------
+  let pendingConfirmResolve = null;
+
+  function closeConfirmModal(answer) {
+    $("confirmModal").classList.remove("open");
+    if (pendingConfirmResolve) {
+      const fn = pendingConfirmResolve;
+      pendingConfirmResolve = null;
+      fn(Boolean(answer));
+    }
+  }
+
+  function confirmModal(title, message, okLabel = "Confirm") {
+    if (pendingConfirmResolve) closeConfirmModal(false);
+    $("confirmTitle").textContent = title;
+    $("confirmBody").textContent = message;
+    $("btnConfirmOk").textContent = okLabel;
+    $("confirmModal").classList.add("open");
+    // Always focus Cancel by default — never the dangerous Confirm button!
+    $("btnConfirmCancel").focus();
+    return new Promise((resolve) => {
+      pendingConfirmResolve = resolve;
+    });
+  }
 
   function showEstopAlarm(msg) {
     $("estopFailMsg").textContent = msg || "Cannot reach backend or hardware transport. HIT THE PHYSICAL AC MAINS CUTOFF IMMEDIATELY!";
@@ -35,6 +72,9 @@
     try {
       const res = await fetch(path, opts);
       const data = await res.json();
+      if (res.status === 403 && String(data.error || "").toLowerCase().includes("token")) {
+        markSessionExpired();
+      }
       if (!res.ok || data.ok === false) {
         console.error("API error:", path, data);
         if (path === "/api/power" && body?.action === "estop") {
@@ -55,7 +95,36 @@
     }
   }
 
+  // Coalesced POST sender for sliders (max 1 in-flight + latest pending value -> zero out-of-order jumps)
+  function makeCoalescedPoster(path) {
+    let inFlight = false;
+    let pending = null;
+    async function flush() {
+      if (inFlight || pending === null) return;
+      inFlight = true;
+      const payload = pending;
+      pending = null;
+      await api(path, payload);
+      inFlight = false;
+      if (pending !== null) flush();
+    }
+    return (payload) => {
+      pending = payload;
+      flush();
+    };
+  }
+  const postPoseCoalesced = makeCoalescedPoster("/api/pose");
+  const postAxesCoalesced = makeCoalescedPoster("/api/axes");
+
+  function markSessionExpired() {
+    sessionExpired = true;
+    $("pillConn").className = "pill danger";
+    $("pillConnText").textContent = "RELOAD PAGE";
+    showToast("Server restarted (session token expired) — refresh browser (Cmd+Shift+R). E-STOP still works!");
+  }
+
   function fireEstop() {
+    closeConfirmModal(false);
     $("helpModal").classList.remove("open");
     document.activeElement?.blur?.();
     return api("/api/power", { action: "estop" });
@@ -76,7 +145,30 @@
   }
 
   // -------------------------------------------------------------------------
-  // Seam 1: State Serialization (autosave, undo, export/import)
+  // Background-Safe Web Worker Heartbeat (500ms -> avoids browser tab throttling!)
+  // -------------------------------------------------------------------------
+  function startHeartbeatWorker() {
+    const ping = async () => {
+      try {
+        const res = await fetch("/api/heartbeat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Dragonfly-Token": CSRF_TOKEN },
+          body: "{}",
+        });
+        if (res.status === 403 && !sessionExpired) markSessionExpired();
+      } catch (_) {}
+    };
+    try {
+      const blob = new Blob(["setInterval(() => postMessage(1), 500);"], { type: "application/javascript" });
+      const w = new Worker(URL.createObjectURL(blob));
+      w.onmessage = ping;
+    } catch (_) {
+      setInterval(ping, 500);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // State Serialization (Undo + Export / Import)
   // -------------------------------------------------------------------------
   function getUiState() {
     return {
@@ -92,18 +184,13 @@
     if (undoStack.length > 30) undoStack.shift();
   }
 
-  function autosave() {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(getUiState()));
-    } catch (_) {}
-  }
-
   async function restoreState(snap, label = "preset") {
     if (!snap || snap.v !== 1) return;
     if (isLiveHardware() && serverState?.armed) {
-      const ok = window.confirm(
-        `Apply ${label} to ARMED REAL HARDWARE?\n\n` +
-        `This updates pose and tuning (${snap.tuning ? `vel=${snap.tuning.vel_limit}%, travel=${snap.tuning.travel}%` : "unchanged"}).`
+      const ok = await confirmModal(
+        `Apply ${label} to ARMED Hardware?`,
+        `This updates pose and tuning (${snap.tuning ? `vel=${snap.tuning.vel_limit}%, travel=${snap.tuning.travel}%` : "unchanged"}) on the live rig.`,
+        "Apply"
       );
       if (!ok) return;
     }
@@ -113,7 +200,7 @@
   }
 
   // -------------------------------------------------------------------------
-  // Seam 2: Centralized Action Registry + Bulletproof E-Stop Keyboard Handling
+  // Centralized Action Registry + Bulletproof Capture-Phase E-Stop Keys
   // -------------------------------------------------------------------------
   function isTextEntryElement(el) {
     if (!el) return false;
@@ -148,23 +235,27 @@
     ).join("");
   }
 
-  // Capture phase so Space/Esc ALWAYS beat focused sliders, checkboxes, selects, or buttons!
+  // Capture phase so Space/Esc ALWAYS beat focused sliders, checkboxes, selects, modals, or buttons!
   window.addEventListener("keydown", (e) => {
     const inText = isTextEntryElement(document.activeElement);
     const mod = e.metaKey || e.ctrlKey;
 
-    // 1. Space ALWAYS triggers E-STOP everywhere except actual text-typing fields
     if (e.code === "Space" && !inText) {
       e.preventDefault();
       e.stopPropagation();
-      fireEstop();
+      if (!e.repeat) fireEstop();
       return;
     }
 
-    // 2. Escape ALWAYS triggers E-STOP if armed on real hardware; otherwise closes Help modal first
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
+      if (e.repeat) return;
+      if ($("confirmModal").classList.contains("open")) {
+        closeConfirmModal(false);
+        if (isLiveHardware() && serverState?.armed) fireEstop();
+        return;
+      }
       if ($("helpModal").classList.contains("open") && (!isLiveHardware() || !serverState?.armed)) {
         $("helpModal").classList.remove("open");
         return;
@@ -173,7 +264,7 @@
       return;
     }
 
-    if (inText) return;
+    if (inText || $("confirmModal").classList.contains("open")) return;
     if (document.activeElement?.tagName === "INPUT" && document.activeElement.type === "number") return;
 
     for (const a of ACTIONS) {
@@ -193,7 +284,6 @@
     }
   }, true);
 
-  // Swallow Space keyup outside text inputs so releasing Space never activates a focused button
   window.addEventListener("keyup", (e) => {
     if (e.code === "Space" && !isTextEntryElement(document.activeElement)) {
       e.preventDefault();
@@ -201,24 +291,14 @@
     }
   }, true);
 
-  // Pause wave generator if user switches away from browser tab
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "hidden" && serverState?.wave?.mode !== "off") {
       api("/api/wave", { mode: "off" });
     }
   });
 
-  // Active 500ms client heartbeat (powers backend 2.5s dead-man watchdog)
-  setInterval(() => {
-    fetch("/api/heartbeat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Dragonfly-Token": CSRF_TOKEN },
-      body: "{}",
-    }).catch(() => {});
-  }, 500);
-
   // -------------------------------------------------------------------------
-  // Build Dynamic Control Grids (With Rich Firmware Tooltips & Inline Help)
+  // Build Dynamic Control Grids (With Firmware Tooltips & Inline Help)
   // -------------------------------------------------------------------------
   const POSE_DEFS = [
     { key: "surge", label: "Surge (Fore/Aft)", min: -100, max: 100, unit: "mm", help: "+Y forward toward power-socket arm" },
@@ -292,14 +372,13 @@
       max: 100,
       def: 40,
       unit: "%",
-      help: "Hard stroke scalar on 140k counts (40% ≈ 205 mm, 100% ≈ 513 mm)",
-      tip: "Firmware 0x0802060c: travel = val * 0.01, multiplying trav_upper_lim (140,000 counts = 513 mm). Best primary safety limiter for first live lifts and tests!",
+      help: "Hard stroke scalar (40% ≈ 205 mm, 100% ≈ 513 mm) — PARKED only on HW",
+      tip: "Firmware 0x0802060c: travel = val * 0.01, multiplying trav_upper_lim (140,000 counts = 513 mm). Locked while lifted on real hardware to prevent instant vertical height jumps — Park (P2) first to adjust.",
       fmt: (v) => `${v}% (~${Math.round(v * 5.13)} mm)`,
     },
   ];
 
   function buildControls() {
-    // 6-Axis Live Telemetry Cards
     $("axesGrid").innerHTML = Array.from({ length: 6 }, (_, i) => `
       <div class="axis-card">
         <div class="axis-top">
@@ -314,7 +393,6 @@
       </div>
     `).join("");
 
-    // 6-DOF Pose Sliders
     $("poseSliders").innerHTML = POSE_DEFS.map((d) => `
       <div class="control-row">
         <div class="control-head">
@@ -331,12 +409,12 @@
       el.addEventListener("input", () => {
         const val = parseFloat(el.value);
         $(`valPose_${d.key}`).textContent = `${val.toFixed(1)} ${d.unit}`;
-        api("/api/pose", { [d.key]: val });
-        autosave();
+        const fullPose = {};
+        for (const p of POSE_DEFS) fullPose[p.key] = parseFloat($(`pose_${p.key}`).value);
+        postPoseCoalesced(fullPose);
       });
     }
 
-    // Individual Axis Override Sliders
     $("axisSliders").innerHTML = Array.from({ length: 6 }, (_, i) => `
       <div class="control-row">
         <div class="control-head">
@@ -352,11 +430,10 @@
       el.addEventListener("input", () => {
         const vals = Array.from({ length: 6 }, (_, j) => parseInt($(`rawAx_${j}`).value, 10));
         $(`valRawAx_${i}`).textContent = vals[i];
-        api("/api/axes", { axes_u16: vals });
+        postAxesCoalesced({ axes_u16: vals });
       });
     }
 
-    // Tuning Sliders (with inline firmware help & hover tooltips)
     $("tuningSliders").innerHTML = TUNE_DEFS.map((d) => `
       <div class="control-row">
         <div class="control-head">
@@ -375,7 +452,6 @@
         const val = parseInt(el.value, 10);
         $(`valTune_${d.key}`).textContent = d.fmt(val);
         api("/api/tuning", { [d.key]: val });
-        autosave();
       });
       el.addEventListener("input", () => {
         $(`valTune_${d.key}`).textContent = d.fmt(parseInt(el.value, 10));
@@ -383,9 +459,10 @@
     }
   }
 
-  function zeroPose(fromHotkey = false) {
+  async function zeroPose(fromHotkey = false) {
     if (fromHotkey && isLiveHardware() && serverState?.armed && serverState?.power_state === "LIFTED") {
-      if (!window.confirm("Zero 6-DOF pose on ARMED & LIFTED hardware?")) return;
+      const ok = await confirmModal("Zero 6-DOF Pose?", "Return the ARMED & LIFTED rig to center (0, 0, 0)?", "Zero Pose");
+      if (!ok) return;
     }
     pushUndo();
     api("/api/wave", { mode: "off" });
@@ -398,7 +475,7 @@
   }
 
   // -------------------------------------------------------------------------
-  // Resizable 3D Viewport (Vertical Height + Horizontal Split) + Persistence
+  // Resizable 3D Viewport (Vertical Height + Horizontal Split)
   // -------------------------------------------------------------------------
   function applyLayoutVars(vpHeight, leftPct) {
     const root = document.documentElement;
@@ -426,7 +503,6 @@
       applyLayoutVars(saved.vpHeight, saved.leftPct);
     } catch (_) {}
 
-    // Vertical height resize below 3D viewport
     const vHandle = $("vResizeHandle");
     let vDrag = false, vStartY = 0, vStartH = 410;
     vHandle.addEventListener("pointerdown", (e) => {
@@ -445,7 +521,6 @@
     vHandle.addEventListener("pointerup", () => { vDrag = false; vHandle.classList.remove("dragging"); });
     vHandle.addEventListener("dblclick", () => { applyLayoutVars(410, undefined); saveLayout(410, undefined); });
 
-    // Horizontal column split between 3D panel and right controls
     const hHandle = $("hSplitHandle");
     let hDrag = false;
     hHandle.addEventListener("pointerdown", (e) => {
@@ -464,7 +539,6 @@
     hHandle.addEventListener("pointerup", () => { hDrag = false; hHandle.classList.remove("dragging"); });
     hHandle.addEventListener("dblclick", () => { applyLayoutVars(undefined, 52); saveLayout(undefined, 52); });
 
-    // Redraw crisply whenever the 3D viewport changes size
     if (window.ResizeObserver) {
       new ResizeObserver(() => {
         if (serverState) drawHexapod(serverState);
@@ -473,7 +547,7 @@
   }
 
   // -------------------------------------------------------------------------
-  // 3D Stewart Platform Renderer (Zero-Dependency Canvas Projection)
+  // 3D Stewart Platform Renderer
   // -------------------------------------------------------------------------
   function project3D(pt, w, h) {
     const [x, y, z] = pt;
@@ -509,7 +583,6 @@
     const h = rect.height;
     ctx.clearRect(0, 0, w, h);
 
-    // Subtle floor grid
     ctx.strokeStyle = "rgba(255,255,255,0.045)";
     ctx.lineWidth = 1;
     for (let g = -900; g <= 900; g += 225) {
@@ -525,7 +598,6 @@
     const plat = state.ik.plat_world;
     const center = project3D([0, 0, 0], w, h);
 
-    // Y-frame base arms
     const armMids = [
       [(base[0][0] + base[1][0]) / 2, (base[0][1] + base[1][1]) / 2, 0],
       [(base[2][0] + base[3][0]) / 2, (base[2][1] + base[3][1]) / 2, 0],
@@ -539,7 +611,6 @@
       ctx.beginPath(); ctx.moveTo(center[0], center[1]); ctx.lineTo(mp[0], mp[1]); ctx.stroke();
     }
 
-    // Central triangle hub aligned to Base.png (+90 Front, -30 RR, -150 RL)
     const hubPts = [
       project3D([0, 175, 18], w, h),
       project3D([152, -88, 18], w, h),
@@ -556,7 +627,6 @@
     ctx.fill();
     ctx.stroke();
 
-    // Depth-sort 6 actuators
     const segs = base.map((b, i) => {
       const p = plat[i];
       const bp = project3D(b, w, h);
@@ -589,7 +659,6 @@
       ctx.fillText(`A${s.i + 1}`, s.bp[0] + 7, s.bp[1] + 4);
     }
 
-    // Upper platform polygon
     const pProj = plat.map((p) => project3D(p, w, h));
     ctx.fillStyle = state.power_state === "ESTOPPED"
       ? "rgba(229, 57, 53, 0.22)"
@@ -602,7 +671,6 @@
     ctx.fill();
     ctx.stroke();
 
-    // Forward nose indicator (+Y = Forward / Dash / Power Socket arm)
     const noseZ = plat.reduce((acc, p) => acc + p[2], 0) / 6;
     const noseA = project3D([0, 0, noseZ], w, h);
     const noseB = project3D([0, 280, noseZ], w, h);
@@ -648,12 +716,11 @@
   }
 
   // -------------------------------------------------------------------------
-  // Render Live State from SSE
+  // Render Live State from SSE (Diff-Synced Tab 4 Inputs -> Zero Clobbering!)
   // -------------------------------------------------------------------------
   function renderState(s) {
     serverState = s;
 
-    // Top status pills
     const pTr = $("pillTransport");
     pTr.className = "pill pill-btn " + (s.transport === "sim" ? "warn" : "ok");
     $("pillTransportText").textContent = s.transport === "udp"
@@ -686,16 +753,21 @@
         }[s.power_state] || `RIG: ${s.power_state}`);
     $("pillPowerText").textContent = powLabel;
 
-    // Resume only valid from PAUSED
     $("btnResume").disabled = s.power_state !== "PAUSED";
+    $("btnPause").disabled = s.power_state !== "LIFTED";
 
-    // Warnings bar (macOS broadcast routing, T1001 config mismatches)
+    // Lock Travel Scale & 100% Full while lifted on real hardware (prevents +154 mm step jump!)
+    const travelLocked = s.transport !== "sim" && ["LIFTING", "LIFTED", "PAUSED"].includes(s.power_state);
+    const travelEl = $("tune_travel");
+    if (travelEl) travelEl.disabled = travelLocked;
+    $("btnTuneFull").disabled = travelLocked;
+
     const allWarns = [...(s.warnings || []), ...(s.last_parsed?.config_dump?.warnings || [])];
+    if (sessionExpired) allWarns.unshift("Session token expired after server restart — reload page (Cmd+Shift+R). Local E-STOP still works!");
     const wb = $("warningsBar");
     wb.classList.toggle("active", allWarns.length > 0);
     if (allWarns.length) wb.textContent = "⚠ " + allWarns.join("  |  ");
 
-    // Lock single-axis / bench controls on real hardware unless Detached Bench Mode is enabled
     const hwLocked = s.transport !== "sim" && !s.detached_bench_mode;
     $("chkBenchMode").checked = Boolean(s.detached_bench_mode);
     $("axisSliders").classList.toggle("bench-locked", hwLocked);
@@ -707,17 +779,40 @@
     if (sweepBtn) sweepBtn.disabled = hwLocked;
     $("btnSendX").disabled = hwLocked || s.transport === "udp";
 
-    // Sync stream, proxy, transport, wave, tactile, and slew controls when not being edited
     $("chkStream").checked = Boolean(s.streaming);
-    $("chkPxForward").checked = Boolean(s.proxy?.forward);
-    if (!initialSynced || document.activeElement !== $("trMode")) $("trMode").value = s.transport;
-    if (!initialSynced || document.activeElement !== $("trUdpIp")) $("trUdpIp").value = s.udp_target_ip;
-    if (document.activeElement !== $("pxPort")) $("pxPort").value = s.proxy.listen_port;
-    if (document.activeElement !== $("pxScale")) {
-      const ps = Math.round(s.proxy.scale * 100);
+
+    // Sync Tab 4 form controls ONLY when server's own value changes (never overwrite dirty user edits!)
+    if (lastSrv.transport !== s.transport) {
+      $("trMode").value = s.transport;
+      lastSrv.transport = s.transport;
+    }
+    if (lastSrv.udp_target_ip !== s.udp_target_ip) {
+      $("trUdpIp").value = s.udp_target_ip;
+      lastSrv.udp_target_ip = s.udp_target_ip;
+    }
+    if (lastSrv.udp_bind_ip !== s.udp_bind_ip) {
+      $("trUdpBind").value = s.udp_bind_ip;
+      lastSrv.udp_bind_ip = s.udp_bind_ip;
+    }
+    if (lastSrv.cdc_port !== s.cdc_port) {
+      $("trCdcPort").value = s.cdc_port;
+      lastSrv.cdc_port = s.cdc_port;
+    }
+    if (lastSrv.px_port !== s.proxy.listen_port) {
+      $("pxPort").value = s.proxy.listen_port;
+      lastSrv.px_port = s.proxy.listen_port;
+    }
+    const ps = Math.round(s.proxy.scale * 100);
+    if (lastSrv.px_scale !== ps) {
       $("pxScale").value = ps;
       $("valPxScale").textContent = `${ps}%`;
+      lastSrv.px_scale = ps;
     }
+    if (lastSrv.px_forward !== Boolean(s.proxy.forward)) {
+      $("chkPxForward").checked = Boolean(s.proxy.forward);
+      lastSrv.px_forward = Boolean(s.proxy.forward);
+    }
+
     if (document.activeElement !== $("waveAmp")) {
       const wa = Math.round(s.wave.amplitude * 100);
       $("waveAmp").value = wa;
@@ -750,16 +845,13 @@
       const mms = Math.round((sv / 65535) * 512.7);
       $("valSlewLimit").textContent = `${sv.toLocaleString()} u16/s (~${mms} mm/s)`;
     }
-    initialSynced = true;
 
-    // 3D viewport + HUD
     drawHexapod(s);
     $("clampBanner").classList.toggle("active", Boolean(s.ik?.clamped));
     $("hudPose").textContent =
       `Surge ${s.pose.surge.toFixed(0)} · Sway ${s.pose.sway.toFixed(0)} · Heave ${s.pose.heave.toFixed(0)} mm | ` +
       `Roll ${s.pose.roll.toFixed(1)} · Pitch ${s.pose.pitch.toFixed(1)} · Yaw ${s.pose.yaw.toFixed(1)} deg`;
 
-    // 6-Axis telemetry cards
     for (let i = 0; i < 6; i++) {
       const u16 = s.axes_u16[i] ?? 32767;
       const pct = (u16 / 65535) * 100;
@@ -773,7 +865,6 @@
       }
     }
 
-    // Pose sliders
     for (const d of POSE_DEFS) {
       const el = $(`pose_${d.key}`);
       if (document.activeElement !== el) {
@@ -782,12 +873,10 @@
       }
     }
 
-    // Wave active buttons
     document.querySelectorAll(".wave-btn").forEach((b) => {
       b.classList.toggle("btn-primary", b.dataset.wave === s.wave.mode);
     });
 
-    // Tuning sliders
     for (const d of TUNE_DEFS) {
       const el = $(`tune_${d.key}`);
       if (document.activeElement !== el) {
@@ -796,7 +885,6 @@
       }
     }
 
-    // Spin monitor
     const sp = s.spin?.data || {};
     drawSpinDial(sp);
     $("spCount").textContent = sp.shadow_count !== undefined ? sp.shadow_count : "—";
@@ -804,18 +892,15 @@
     $("spIdx").textContent = sp.index_found !== undefined ? (sp.index_found ? "YES" : "no") : "—";
     $("spErr").textContent = sp.vbus !== undefined ? `${sp.enc_err} / ${sp.vbus}V` : (sp.status || "idle");
 
-    // Calibration log
     if (s.calibration?.log?.length) {
       $("calLog").textContent = s.calibration.log.join("\n");
       $("calLog").scrollTop = $("calLog").scrollHeight;
     }
 
-    // Proxy status
     $("pxStats").textContent = s.proxy.running
       ? `LISTENING :${s.proxy.listen_port} | pkts=${s.proxy.packets} | scale=${Math.round(s.proxy.scale * 100)}% | fwd=${s.proxy.forward ? "LIVE" : "VIEW-ONLY"}\nLast: ${s.proxy.last_frame || "(waiting for FlyPT Mover)"}`
       : "Proxy stopped.";
 
-    // Decoded T1001 config
     const cfg = s.last_parsed?.config_dump;
     const ser = s.last_parsed?.serial;
     if (cfg || ser) {
@@ -834,7 +919,6 @@
       $("decodedCfg").innerHTML = items.map(([k, v]) => `<div class="kv"><div class="k">${k}</div><div class="v">${escapeHtml(v)}</div></div>`).join("");
     }
 
-    // Wire log
     const wl = $("wireLog");
     const wasBottom = wl.scrollTop + wl.clientHeight >= wl.scrollHeight - 24;
     wl.innerHTML = (s.wire_log || []).map((e) => {
@@ -854,16 +938,23 @@
   async function refreshHardware() {
     const hw = await api("/api/discover");
     const cdcSel = $("trCdcPort");
+    const prevCdc = cdcSel.value || serverState?.cdc_port || "";
     cdcSel.innerHTML = `<option value="">Auto-detect /dev/cu.usbmodem*</option>` +
       (hw.cdc_ports || []).map((p) => `<option value="${escapeHtml(p)}">${escapeHtml(p)}</option>`).join("");
+    if (prevCdc) cdcSel.value = prevCdc;
+
     const bindSel = $("trUdpBind");
+    const prevBind = bindSel.value || serverState?.udp_bind_ip || "0.0.0.0";
     bindSel.innerHTML = `<option value="0.0.0.0">0.0.0.0 (All interfaces — Wi-Fi risk on macOS)</option>` +
       (hw.interfaces || []).map((i) => `<option value="${escapeHtml(i.ip)}">${escapeHtml(i.iface)} (${escapeHtml(i.ip)})</option>`).join("");
-    if (serverState?.udp_bind_ip) bindSel.value = serverState.udp_bind_ip;
+    if (prevBind) bindSel.value = prevBind;
   }
 
   function wireEvents() {
     $("btnDismissAlarm").addEventListener("click", () => $("estopFailBanner").classList.remove("active"));
+    $("btnConfirmCancel").addEventListener("click", () => closeConfirmModal(false));
+    $("btnConfirmOk").addEventListener("click", () => closeConfirmModal(true));
+    $("confirmModal").addEventListener("click", (e) => { if (e.target === $("confirmModal")) closeConfirmModal(false); });
 
     $("tabBar").addEventListener("click", (e) => {
       const btn = e.target.closest(".tab");
@@ -872,8 +963,7 @@
 
     $("pillTransport").addEventListener("click", () => switchTab("transport"));
 
-    // Master Hardware ARM / DISARM toggle
-    $("btnArm").addEventListener("click", () => {
+    $("btnArm").addEventListener("click", async () => {
       if (!serverState || serverState.transport === "sim") {
         switchTab("transport");
         showToast("Currently in Simulation mode — switch transport to UDP or USB CDC in Tab 4 to arm hardware.");
@@ -882,23 +972,22 @@
       if (serverState.armed) {
         api("/api/safety", { armed: false });
       } else {
-        const ok = window.confirm(
-          `ARM REAL HARDWARE OUTPUT (${serverState.transport.toUpperCase()})?\n\n` +
-          "This enables motion commands to the Dragonfly rig.\n" +
-          "Confirm the area is clear and a physical AC mains cutoff is within reach."
+        const ok = await confirmModal(
+          `ARM REAL HARDWARE (${serverState.transport.toUpperCase()})?`,
+          "This enables live motion output to the Dragonfly rig.\nConfirm the area is clear and a physical AC mains cutoff is within reach.",
+          "ARM HARDWARE"
         );
         if (ok) api("/api/safety", { armed: true });
       }
     });
 
-    // Detached Bench Mode unlock toggle
-    $("chkBenchMode").addEventListener("change", (e) => {
+    $("chkBenchMode").addEventListener("change", async (e) => {
       const wantOn = e.target.checked;
       if (wantOn && isLiveHardware()) {
-        const ok = window.confirm(
-          "Enable Detached Bench Mode on REAL HARDWARE?\n\n" +
-          "Single-axis commands can RACK or BEND an assembled hexapod.\n" +
-          "Only enable this when testing a mechanically detached actuator."
+        const ok = await confirmModal(
+          "Enable Detached Bench Mode on REAL HARDWARE?",
+          "Single-axis commands can RACK or BEND an assembled hexapod.\nOnly enable this when testing a mechanically detached actuator.",
+          "Enable Bench Mode"
         );
         if (!ok) {
           e.target.checked = false;
@@ -908,7 +997,6 @@
       api("/api/safety", { detached_bench_mode: wantOn });
     });
 
-    // Slew-rate limiter slider
     $("slewLimit").addEventListener("input", () => {
       const sv = parseInt($("slewLimit").value, 10);
       const mms = Math.round((sv / 65535) * 512.7);
@@ -918,20 +1006,16 @@
       api("/api/safety", { max_slew_u16_per_sec: parseInt($("slewLimit").value, 10) });
     });
 
-    // Topbar Power
-    $("btnLift").addEventListener("click", () => {
+    $("btnLift").addEventListener("click", async () => {
       if (isLiveHardware()) {
         if (!serverState.armed) {
           showToast("Blocked P3 Lift: Hardware is DISARMED. Click DISARMED pill to arm first.");
           return;
         }
-        const ok = window.confirm(
-          "Send P3 LIFT to REAL HARDWARE?\n\n" +
-          "Confirm:\n" +
-          "• All 6 actuators are mechanically attached (including Axis 6!)\n" +
-          "• Area around the platform is clear\n" +
-          "• Physical AC E-stop / breaker is within reach\n\n" +
-          "(A 6-second homing lockout will run before live motion unlocks.)"
+        const ok = await confirmModal(
+          "Send P3 LIFT to REAL HARDWARE?",
+          "Confirm:\n• All 6 actuators are mechanically bolted to the platform (including Axis 6!)\n• Area around the platform is clear\n• Physical AC E-stop / breaker is within reach\n\n(A 6-second homing lockout will run before live motion unlocks.)",
+          "Send P3 Lift"
         );
         if (!ok) return;
       }
@@ -939,8 +1023,11 @@
     });
     $("btnPark").addEventListener("click", () => api("/api/power", { action: "park" }));
     $("btnPause").addEventListener("click", () => api("/api/power", { action: "pause" }));
-    $("btnResume").addEventListener("click", () => {
-      if (isLiveHardware() && !window.confirm("Resume live motion on REAL HARDWARE from frozen setpoint?")) return;
+    $("btnResume").addEventListener("click", async () => {
+      if (isLiveHardware()) {
+        const ok = await confirmModal("Resume Motion?", "Resume live motion output on REAL HARDWARE at the currently held setpoint?", "Resume");
+        if (!ok) return;
+      }
       api("/api/power", { action: "resume" });
     });
     $("btnEstop").addEventListener("click", () => fireEstop());
@@ -952,12 +1039,10 @@
       if (serverState) drawHexapod(serverState);
     });
 
-    // Modal
     $("btnHelp").addEventListener("click", () => $("helpModal").classList.add("open"));
     $("btnCloseHelp").addEventListener("click", () => $("helpModal").classList.remove("open"));
     $("helpModal").addEventListener("click", (e) => { if (e.target === $("helpModal")) $("helpModal").classList.remove("open"); });
 
-    // 3D Orbit drag & wheel
     const canvas = $("hexCanvas");
     canvas.addEventListener("pointerdown", (e) => { dragging = true; lastMouse = { x: e.clientX, y: e.clientY }; canvas.setPointerCapture(e.pointerId); });
     canvas.addEventListener("pointermove", (e) => {
@@ -974,10 +1059,8 @@
       if (serverState) drawHexapod(serverState);
     }, { passive: false });
 
-    // Stream toggle
     $("chkStream").addEventListener("change", (e) => api("/api/pose", { streaming: e.target.checked }));
 
-    // Wave generator
     document.querySelectorAll(".wave-btn").forEach((b) => {
       b.addEventListener("click", async () => {
         const mode = b.dataset.wave;
@@ -1006,17 +1089,20 @@
       if (serverState?.wave?.mode !== "off") api("/api/wave", { mode: serverState.wave.mode, freq_hz: parseFloat(f) });
     });
 
-    // Tuning presets
     $("btnTuneSafe").addEventListener("click", () => {
       pushUndo();
-      api("/api/tuning", { vel_limit: 40, accel: 40, gain: 50, response: 50, rpm_gain: 0, travel: 40 });
+      const payload = { vel_limit: 40, accel: 40, gain: 50, response: 50, rpm_gain: 0 };
+      if (!isLiveHardware() || !["LIFTING", "LIFTED", "PAUSED"].includes(serverState?.power_state)) {
+        payload.travel = 40;
+      }
+      api("/api/tuning", payload);
     });
-    $("btnTuneFull").addEventListener("click", () => {
+    $("btnTuneFull").addEventListener("click", async () => {
       if (isLiveHardware()) {
-        const ok = window.confirm(
-          "Set Insecta tuning to 100% FULL SPEED & TRAVEL?\n\n" +
-          "Vel Limit = 750 mm/s, Accel = 100%, Gain = 100%, Travel = 100% (513 mm).\n" +
-          "Only use this on a fully tested, bolted, clear rig!"
+        const ok = await confirmModal(
+          "Set Tuning to 100% FULL SPEED & TRAVEL?",
+          "Vel Limit = 750 mm/s, Accel = 100%, Gain = 100%, Travel = 100% (513 mm).\nOnly use on a parked, fully verified, clear rig!",
+          "Set 100% Full"
         );
         if (!ok) return;
       }
@@ -1024,7 +1110,6 @@
       api("/api/tuning", { vel_limit: 100, accel: 100, gain: 100, response: 100, rpm_gain: 50, travel: 100 });
     });
 
-    // Tactile
     const pushTac = () => api("/api/tactile", {
       rpm: parseInt($("tacRpm").value, 10),
       throttle: parseInt($("tacThrottle").value, 10) / 100,
@@ -1039,32 +1124,34 @@
       $(`bump${i}`).addEventListener("change", pushTac);
     }
 
-    // Direct x move (requires confirmation on real hardware)
-    $("btnSendX").addEventListener("click", () => {
+    $("btnSendX").addEventListener("click", async () => {
       const m = parseInt($("xMotor").value, 10);
       const pos = parseFloat($("xPos").value);
       const speed = parseFloat($("xSpeed").value);
       if (isLiveHardware()) {
-        const ok = window.confirm(`Send single-motor bench move?\n\nx ${m} ${pos} ${speed}\n\nConfirm this actuator is MECHANICALLY DETACHED!`);
+        const ok = await confirmModal(
+          "Send Single-Motor Bench Move?",
+          `Command: x ${m} ${pos} ${speed}\nConfirm this actuator is MECHANICALLY DETACHED from the platform!`,
+          "Send x Move"
+        );
         if (!ok) return;
       }
       api("/api/test_move", { motor: m, pos, speed });
     });
 
-    // Calibration & Spin monitor (auto-uncheck safety checkbox whenever board/axis changes!)
     $("calBoard").addEventListener("change", () => { $("chkCalSafe").checked = false; });
     $("calAxis").addEventListener("change", () => { $("chkCalSafe").checked = false; });
     $("btnSpinStart").addEventListener("click", () => api("/api/calibration/spin", {
       enabled: true, board: $("calBoard").value, axis: $("calAxis").value,
     }));
     $("btnSpinStop").addEventListener("click", () => api("/api/calibration/spin", { enabled: false }));
-    $("btnRunCal").addEventListener("click", () => {
+    $("btnRunCal").addEventListener("click", async () => {
       const board = $("calBoard").value;
       const axis = $("calAxis").value;
-      const ok = window.confirm(
-        `RUN LIVE 36A MOTOR CALIBRATION on Board ${board} ${axis} over Fibre USB?\n\n` +
-        "This PHYSICALLY SPINS THE MOTOR SHAFT even in Simulation mode!\n" +
-        "Confirm the actuator is detached, horizontal, extended >= 10 cm, and clear."
+      const ok = await confirmModal(
+        `RUN LIVE 36A MOTOR CALIBRATION (Board ${board} ${axis})?`,
+        "This PHYSICALLY SPINS THE MOTOR SHAFT over Fibre USB even in Simulation mode!\n\nConfirm the actuator is detached, horizontal, extended >= 10 cm, and clear.",
+        "Run 36A Calibration"
       );
       if (!ok) return;
       api("/api/calibration/run", {
@@ -1076,7 +1163,6 @@
       $("chkCalSafe").checked = false;
     });
 
-    // Transport & FlyPT proxy
     $("btnApplyTransport").addEventListener("click", () => api("/api/transport", {
       mode: $("trMode").value,
       udp_target_ip: $("trUdpIp").value.trim(),
@@ -1094,7 +1180,6 @@
     }));
     $("btnProxyStop").addEventListener("click", () => api("/api/proxy", { enabled: false }));
 
-    // Export / Import JSON preset
     $("btnExport").addEventListener("click", () => {
       const blob = new Blob([JSON.stringify(getUiState(), null, 2)], { type: "application/json" });
       const a = document.createElement("a");
@@ -1114,7 +1199,6 @@
       }
     });
 
-    // Wire queries
     document.querySelectorAll("[data-query]").forEach((b) => {
       b.addEventListener("click", () => api("/api/query", { cmd: b.dataset.query }));
     });
@@ -1128,14 +1212,13 @@
     $("rawCmd").addEventListener("keydown", (e) => { if (e.key === "Enter") sendRaw(); });
   }
 
-  // -------------------------------------------------------------------------
-  // SSE Connection
-  // -------------------------------------------------------------------------
   function connectSSE() {
     const es = new EventSource("/api/events");
     es.onopen = () => {
-      $("pillConn").className = "pill ok";
-      $("pillConnText").textContent = "SERVER OK";
+      if (!sessionExpired) {
+        $("pillConn").className = "pill ok";
+        $("pillConnText").textContent = "SERVER OK";
+      }
     };
     es.onmessage = (ev) => {
       try {
@@ -1144,7 +1227,7 @@
     };
     es.onerror = () => {
       $("pillConn").className = "pill danger";
-      $("pillConnText").textContent = "RECONNECT...";
+      $("pillConnText").textContent = sessionExpired ? "RELOAD PAGE" : "RECONNECT...";
     };
   }
 
@@ -1153,5 +1236,6 @@
   renderShortcutsModal();
   wireEvents();
   refreshHardware();
+  startHeartbeatWorker();
   connectSSE();
 })();

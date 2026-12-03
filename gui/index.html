@@ -353,6 +353,18 @@
 
   <div class="hint-foot">Press <span class="kbd">?</span> for shortcuts &middot; <span class="kbd">Space</span> / <span class="kbd">Esc</span> triggers Soft E-Stop (Disarm + 5&times; Stop) &middot; Always keep physical AC E-Stop within reach</div>
 
+  <!-- Non-Blocking Async Safety Confirmation Modal (never freezes heartbeats or Space E-Stop!) -->
+  <div class="modal-backdrop" id="confirmModal" role="dialog" aria-modal="true">
+    <div class="modal modal-confirm">
+      <h3 id="confirmTitle">Confirm Action</h3>
+      <p id="confirmBody" class="confirm-body"></p>
+      <div class="row-inline" style="justify-content:flex-end; margin-top:14px;">
+        <button class="btn btn-sm" id="btnConfirmCancel">Cancel</button>
+        <button class="btn btn-sm btn-warn-outline" id="btnConfirmOk">Confirm</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Shortcut Cheat Sheet Modal -->
   <div class="modal-backdrop" id="helpModal">
     <div class="modal">
