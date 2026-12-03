@@ -39,7 +39,7 @@ Rather than doing error-prone hex editing, manual JSON tweaking, or blind serial
 ## Tool 4: `tools/udp_rig_test.py` (Safe Interactive UDP & Serial Bench Tester)
 
 **Purpose:** Send single, explicit, rate-limited commands without launching full FlyPT Mover:
-- **Track A UDP mode (`255.255.255.255:20108`):** `p3`, `p2`, `center` (all 6 axes `32767` with conservative tuning `50 50 50 50 0 50`), single-axis nudge (`--axis 5 --delta +1000`), and instant `Ctrl-C` → sends `P2\r` park!
+- **Track A UDP mode (`255.255.255.255:20108`):** `p3`, `p2`, `center` (all 6 axes `32767` with vdiv-safe tuning `100 40 50 50 0 100`), single-axis nudge (`--axis 5 --delta +1000`), and instant `Ctrl-C` → sends `P2\r` park!
 - **Track A USB CDC / UART mode (`460800` baud):** Send `c8` (read serial), `C 0 1` (read telemetry), `x 0 <pos> 500` (gentle single-motor bench test).
 - **Track B native ODrive ASCII mode (`115200` baud):** Send `r vbus_voltage`, `r axis0.error`, and clamped `p 0 <turns>` steps with hard software ceiling check (`<= 34.0` turns).
 

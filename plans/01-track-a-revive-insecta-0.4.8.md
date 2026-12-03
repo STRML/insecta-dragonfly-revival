@@ -109,7 +109,7 @@ Verify after reboot:
 
 1. Reconnect all 3 ODrives to the internal UART bridge harnesses (keep actuators disconnected/unloaded or follow [03-calibration-and-bringup-checklist.md](./03-calibration-and-bringup-checklist.md) Gate 2 & Gate 3).
 2. Connect Ethernet cable from PC to the PSU housing.
-3. Run `tools/udp_rig_test.py` (or `DragonFly_Info base/DragonFly.Mover` with **`NUDInterval = 5` ms** — do NOT drop to 2 ms on `0.4.8-dev`! — and **start with conservative tuning parameters `50 50 50 50 0 50`** instead of `100 100 100 100 100 100`!).
+3. Wait **>= 25 s after PSU power-on** (automatic boot deadstop homing runs at `t = 24 s`), then run `gui/server.py` (or `tools/udp_rig_test.py` / `build/profiles/DragonFly-TrackA-Safe.Mover` with **`NUDInterval = 5` ms**, **`NUDStartTime = 10000` ms**, and **vdiv-safe tuning `100 40 50 50 0 100`** — keep `VEL_LIM = 100` because `0x0802068a vdiv.f32` makes `< 100` run FASTER, and keep `TRAVEL = 100` to match boot `P3` center!).
 4. Verify:
    - `P3\r`: All 6 actuators calibrate index, find bottom deadstop, and rise smoothly in unison to identical center height!
    - Manual Mover sliders (Heave, Pitch, Roll, Sway, Surge, Yaw): Verify every single axis moves in the right direction and matches `Base.png` / `Platform.png` (confirming `drive_id = 120/121/122` and `DragonFly.Mover`'s key rotation!).

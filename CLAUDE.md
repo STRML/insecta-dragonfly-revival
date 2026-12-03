@@ -52,6 +52,18 @@ Never recommend or generate commands/binaries that violate these hardware invari
 - **Custom UART ASCII Commands:** `A %u %f`, `P %u` (`0`=run, `1`=pause, `2`=park, `3`=lift to center), `G %u %f %f %f %f %f %f`, `T %u %f %f %f %f` (`T 48`=RPM, `T 100`=4× bump), `E%u %f` (`E2`=throttle `0..1`), `C %u %u ...`, `x %u %f %f`, `c8`.
 - **Recovered Axis 5–6 Original NVM (Sector 11 `+0x1680`):**
   - `drive_id = 122`, `trav_upper_lim = 177000`, `vel_limit = 10000`, `axis0.encoder.offset = 4077`, `axis1.encoder.offset = -3638`, `axis0 R/L = 0.03147 Ω / 89.34 µH`, `axis1 R/L = 0.02930 Ω / 87.87 µH`.
+- **5 Proven Insecta `0.4.8-dev` Firmware Bugs** (full disassembly in [`kb/firmware/insecta-vs-stock-odrive-0.4.8.md`](./kb/firmware/insecta-vs-stock-odrive-0.4.8.md)):
+  1. `0x0802068a` (`G` `vdiv.f32` inversion): `vel_limit = (turns/60)/(vel_pct*0.01)*cpr` — `100` is slowest nominal (`204,800 counts/s`), `40` is 2.5× faster (`512,000`), `0` is `+Inf`. Always use `vel_pct = 100` (Track A safe `G`: `100 40 50 50 0 100`).
+  2. `0x08010364` (`P 3` sign bug & timing): magnitude cap without copying sign drives UP if `P 3` is called while `pos > 1.2 * target`; `P 3` takes `8.03–8.94 s` (enforce `>= 10 s` lift lockout).
+  3. `0x0800e2ec` (dead overvoltage fault & brake clamp): increments `undervolt_cnt` instead of `overvolt_cnt` so `AXIS_ERROR_DC_BUS_OVER_VOLTAGE` (`0x0004`) never trips; on Board 1–2 (`v_ov = 25 V`), `(2/3)*(v_ov - v_init) < 2.0 V` disables active 80% brake clamping.
+  4. `0x080104b6` (`P 1` crushes `vel_limit`): `P 1` (Pause) decays `vel_limit *= 0.99` at 8 kHz to `~1980 counts/s`, and neither `P 0`, `P 2`, nor `P 3` restores it until `G` is re-sent.
+  5. `0x08010434` / `0x0800e312` (`charge_pump` latch + 24 s boot homing): `150 ms` of UDP silence latches `hold_zero` (`vel = 0`; `A` cannot clear it — maintain `>= 15–20 Hz` keepalives while lifted, or send `P 0`/`P 2`/`P 3`). Boot auto-runs `-2000 counts/s` bottom-deadstop homing at `t = 24 s` — wait `>= 25 s` after PSU power-on before commanding. `G` clamps `travel` to `[20, 100]`.
+
+### Current Rig State & Local Tooling
+- **Live Rig State:** All 3 `ODrive v3.6-24V` boards are flashed to Track A unlocked `0.4.8-dev` (`drive_id = 120 / 121 / 122`, unified `trav_upper_lim = 140000`, `vel_limit = 204800`, `Ipeak = 70 A`). Axes 1–5 are verified in `CLOSED_LOOP_CONTROL` with startup index search + closed-loop enabled. Axis 6 (`Board 5–6 axis1`) is detached with its red `AS5047P` endcap off and safely parked in `IDLE` (`startup_* = False`); USB remains plugged into Board 5–6 (`0x0000207835843056`). See [`TODO.md`](./TODO.md) for the bringup queue.
+- **Mission Control Web GUI:** `python3 gui/server.py` (localhost `:8765`, CSRF/Origin/Host hardened, Tabs: Rig Control, Insecta Tuning, Board 5–6 USB Calibration, Live Telemetry).
+- **Legacy `odrive==0.4.12` Python Venv (macOS):** `DYLD_LIBRARY_PATH=/opt/homebrew/lib ~/.cache/insecta/odrive04-venv/bin/python3.11` (auto-detected by `gui/server.py`).
+- **Safety & Fuzzer Test Suite:** `python3 -m unittest -v tests/test_gui_safety.py` (runs loopback UDP + PTY mock CDC stateful fuzzer and protocol/security tests).
 
 ### FlyPT Mover Geometry Warning
 - `DragonFly_Info base/DragonFly.Mover` uses `L1=1030, L2=125, L3=125, L4=1030, Middle=1025, Range=200` (mm) over UDP `255.255.255.255:20108`.

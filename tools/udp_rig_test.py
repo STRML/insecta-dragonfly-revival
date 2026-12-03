@@ -3,7 +3,7 @@
 Safe bench & rig tester for Insecta Dragonfly (Track A UDP/UART + Track B ODrive 0.5.6 ASCII).
 
 Safety design:
-  - Defaults to conservative tuning (50/50/50/50/0/50 on Track A; clamped <= 34.0 turns on Track B).
+  - Defaults to vdiv-safe tuning (`100 40 50 50 0 100` on Track A: `vel_limit=100` is slowest nominal due to firmware `0x0802068a vdiv.f32` bug, `travel=100` matches boot `P3` center; Track B clamped <= 34.0 turns).
   - Supports --dry-run to inspect exact wire packets without touching network/serial ports.
   - In UDP streaming mode, Ctrl-C automatically sends P2\\r (park) before exiting.
 
@@ -35,12 +35,12 @@ def build_track_a_frame(
     axes: list[int],
     rpm: int = 0,
     accel_pedal: int = 0,
-    vel_lim: int = 50,
-    accel_lim: int = 50,
+    vel_lim: int = 100,
+    accel_lim: int = 40,
     gain: int = 50,
     response: int = 50,
     rpm_gain: int = 0,
-    travel: int = 50,
+    travel: int = 100,
 ) -> bytes:
     assert len(axes) == 6
     clamped = [max(0, min(65535, int(v))) for v in axes]
@@ -185,11 +185,11 @@ def main() -> int:
     p_udp.add_argument("--delta", type=int, default=1000, help="16-bit offset from 32767 for nudge")
     p_udp.add_argument("--duration", type=float, default=2.0)
     p_udp.add_argument("--interval-ms", type=float, default=5.0)
-    p_udp.add_argument("--vel", type=int, default=50)
-    p_udp.add_argument("--accel", type=int, default=50)
+    p_udp.add_argument("--vel", type=int, default=100, help="Keep at 100 (0x0802068a vdiv bug makes <100 FASTER)")
+    p_udp.add_argument("--accel", type=int, default=40)
     p_udp.add_argument("--gain", type=int, default=50)
     p_udp.add_argument("--response", type=int, default=50)
-    p_udp.add_argument("--travel", type=int, default=50)
+    p_udp.add_argument("--travel", type=int, default=100, help="20..100 (100 matches boot P3 center)")
     p_udp.add_argument("--dry-run", action="store_true")
 
     p_sa = sub.add_parser("serial-a", help="Track A: Direct Insecta 0.4.8-dev ODrive serial (460800 baud)")

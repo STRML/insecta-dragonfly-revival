@@ -287,7 +287,9 @@ Applies to **both** `axis0` and `axis1` (`%u` is ignored):
 
 ## 5. Actionable Firmware-vs-`gui/server.py` Mismatches
 
-Every mismatch below was verified directly against `gui/server.py` and the disassembly above:
+> **Status:** Every P0 and P1 mismatch below was fixed in commit `4b30704` (`gui/server.py`, `gui/app.js`, `gui/index.html`, `build/profiles/DragonFly-TrackA-Safe.Mover`) and verified by the 20-test / 1,600-step stateful safety suite (`tests/test_gui_safety.py`). The table below preserves the original audit findings for reference.
+
+Every mismatch below was verified directly against `gui/server.py` (pre-`4b30704`) and the disassembly above:
 
 | Severity | Area | Current `gui/server.py` Behavior | Actual Insecta `0.4.8-dev` Behavior | Required Protection / Fix in `gui/server.py` |
 |---|---|---|---|---|

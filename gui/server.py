@@ -50,7 +50,9 @@ from urllib.parse import urlparse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GUI_DIR = Path(__file__).resolve().parent
-LEGACY_PY = Path("/tmp/odrive04-venv/bin/python3.11")
+_DURABLE_LEGACY_PY = Path.home() / ".cache/insecta/odrive04-venv/bin/python3.11"
+_TMP_LEGACY_PY = Path("/tmp/odrive04-venv/bin/python3.11")
+LEGACY_PY = _DURABLE_LEGACY_PY if _DURABLE_LEGACY_PY.exists() else _TMP_LEGACY_PY
 
 STATIC_ALLOWLIST = {"index.html", "app.js", "styles.css"}
 READONLY_QUERY_ALLOWLIST = {"c8", "C 8 0", "C 8 1", "C 7 0", "C 7 1"}

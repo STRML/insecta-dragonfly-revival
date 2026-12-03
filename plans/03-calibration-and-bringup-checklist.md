@@ -45,7 +45,7 @@ Repeat for each of the 6 actuators (`Axis 1`..`Axis 6`):
 - [ ] Re-mount all 6 actuators cleanly; remove platform cribbing while keeping clearance around the frame.
 - [ ] Double-check physical mapping: `Axis 1` (rear-left), `Axis 2` (rear-right), `Axis 3` (front-right-rear), `Axis 4` (front-right-outer), `Axis 5` (front-left-outer), `Axis 6` (front-left-rear) — cross-check against `DragonFly_Info base/Base.png` and `Platform.png`.
 - [ ] Power on 24V: watch all 6 axes complete index search cleanly (`dump_errors` clean on all 3 boards).
-- [ ] **Track A:** Send `P3\r` (with conservative tuning params `50 50 50 50 0 50`). Watch all 6 actuators find bottom and rise **level and in unison** to center height.
+- [ ] **Track A:** Wait **>= 25 s after PSU power-on** for automatic boot deadstop homing, then send `P3\r` (wait **10 s** for lift settle, with vdiv-safe tuning `100 40 50 50 0 100` — never `< 100` on `VEL_LIM`, and never re-send `P3` while lifted!). Watch all 6 actuators rise **level and in unison** to center height.
 - [ ] **Track B:** Connect FlyPT Mover with `Gain = 0.25` and `Range` conservative; watch platform rise level to center.
 - [ ] **Single-DOF sign check using Mover manual sliders (small ±10 mm / ±2° excursions):**
   - `+Heave` → platform moves straight **UP** (all 6 extend equally)
