@@ -73,14 +73,13 @@
   // Seam 2: Centralized Action Registry + Keyboard Shortcuts
   // -------------------------------------------------------------------------
   const ACTIONS = [
-    { id: "estop", label: "Emergency Stop / Park", keys: ["Space", "Escape"], globalInInput: true, run: () => {
+    { id: "estop", label: "Software E-Stop (Disarm + 5x Stop)", keys: ["Space", "Escape"], globalInInput: true, run: () => {
       if ($("helpModal").classList.contains("open")) {
         $("helpModal").classList.remove("open");
         return;
       }
       api("/api/power", { action: "estop" });
     }},
-    { id: "lift", label: "Lift platform to center (P3)", keys: ["l"], run: () => api("/api/power", { action: "lift" }) },
     { id: "park", label: "Smooth park platform (P2)", keys: ["p"], run: () => api("/api/power", { action: "park" }) },
     { id: "zero", label: "Zero 6-DOF pose & stop waves", keys: ["z"], run: () => zeroPose() },
     { id: "undo", label: "Undo last pose/tuning change", keys: ["Mod+z"], run: () => {
@@ -143,12 +142,12 @@
   // Build Dynamic Control Grids
   // -------------------------------------------------------------------------
   const POSE_DEFS = [
-    { key: "surge", label: "Surge (Fore/Aft)", min: -120, max: 120, unit: "mm" },
-    { key: "sway", label: "Sway (Left/Right)", min: -120, max: 120, unit: "mm" },
-    { key: "heave", label: "Heave (Up/Down)", min: -140, max: 140, unit: "mm" },
-    { key: "roll", label: "Roll", min: -18, max: 18, unit: "deg" },
-    { key: "pitch", label: "Pitch", min: -18, max: 18, unit: "deg" },
-    { key: "yaw", label: "Yaw", min: -20, max: 20, unit: "deg" },
+    { key: "surge", label: "Surge (Fore/Aft)", min: -100, max: 100, unit: "mm" },
+    { key: "sway", label: "Sway (Left/Right)", min: -100, max: 100, unit: "mm" },
+    { key: "heave", label: "Heave (Up/Down)", min: -120, max: 120, unit: "mm" },
+    { key: "roll", label: "Roll", min: -14, max: 14, unit: "deg" },
+    { key: "pitch", label: "Pitch", min: -14, max: 14, unit: "deg" },
+    { key: "yaw", label: "Yaw", min: -16, max: 16, unit: "deg" },
   ];
 
   const TUNE_DEFS = [
@@ -322,11 +321,11 @@
       ctx.beginPath(); ctx.moveTo(center[0], center[1]); ctx.lineTo(mp[0], mp[1]); ctx.stroke();
     }
 
-    // Central triangle hub + glowing amber LED when lifted
+    // Central triangle hub aligned to Base.png arms (+90 deg Front/Power Socket, -30 deg RR, -150 deg RL)
     const hubPts = [
-      project3D([-170, 0, 18], w, h),
-      project3D([110, -155, 18], w, h),
-      project3D([110, 155, 18], w, h),
+      project3D([0, 175, 18], w, h),
+      project3D([152, -88, 18], w, h),
+      project3D([-152, -88, 18], w, h),
     ];
     ctx.fillStyle = "#161a22";
     ctx.strokeStyle = state.power_state === "LIFTED" ? "#f59e0b" : "#3a4252";
@@ -389,12 +388,16 @@
     ctx.fill();
     ctx.stroke();
 
-    // Forward nose indicator (+X)
-    const noseA = project3D([0, 0, plat[0][2]], w, h);
-    const noseB = project3D([240, 0, plat[0][2]], w, h);
+    // Forward nose indicator (+Y = Forward / Dash / Power Socket arm, per Base.png & Platform.png)
+    const noseZ = plat.reduce((acc, p) => acc + p[2], 0) / 6;
+    const noseA = project3D([0, 0, noseZ], w, h);
+    const noseB = project3D([0, 280, noseZ], w, h);
     ctx.strokeStyle = "#e53935";
-    ctx.lineWidth = 2;
+    ctx.lineWidth = 2.4;
     ctx.beginPath(); ctx.moveTo(noseA[0], noseA[1]); ctx.lineTo(noseB[0], noseB[1]); ctx.stroke();
+    ctx.fillStyle = "#ff8a88";
+    ctx.font = "bold 10px ui-monospace, Menlo, monospace";
+    ctx.fillText("FWD (+Y)", noseB[0] + 6, noseB[1] + 3);
 
     ctx.restore();
   }
@@ -445,6 +448,18 @@
         ? `OUT: USB (${s.cdc_port.split("/").pop()}) ▾`
         : "OUT: SIM (NO RIG) ▾";
 
+    const pArm = $("btnArm");
+    if (s.transport === "sim") {
+      pArm.className = "pill pill-btn";
+      $("btnArmText").textContent = "SAFE (SIM)";
+    } else if (s.armed) {
+      pArm.className = "pill pill-btn armed";
+      $("btnArmText").textContent = "ARMED · LIVE";
+    } else {
+      pArm.className = "pill pill-btn warn";
+      $("btnArmText").textContent = "DISARMED (CLICK TO ARM)";
+    }
+
     const pPow = $("pillPower");
     pPow.className = "pill " + (s.power_state === "LIFTED" ? "ok" : s.power_state === "ESTOPPED" ? "danger" : "warn");
     const powLabel = {
@@ -454,6 +469,28 @@
       ESTOPPED: "RIG: E-STOPPED",
     }[s.power_state] || `RIG: ${s.power_state}`;
     $("pillPowerText").textContent = powLabel;
+
+    // Lock single-axis bench controls on real hardware unless Detached Bench Mode is enabled
+    const hwLocked = s.transport !== "sim" && !s.detached_bench_mode;
+    $("chkBenchMode").checked = Boolean(s.detached_bench_mode);
+    $("axisSliders").classList.toggle("bench-locked", hwLocked);
+    for (let i = 0; i < 6; i++) {
+      const rEl = $(`rawAx_${i}`);
+      if (rEl) rEl.disabled = hwLocked;
+    }
+    const sweepBtn = document.querySelector('.wave-btn[data-wave="axis_sweep"]');
+    if (sweepBtn) sweepBtn.disabled = hwLocked;
+    $("btnSendX").disabled = hwLocked;
+
+    // Sync stream, proxy forward, slew limit
+    $("chkStream").checked = Boolean(s.streaming);
+    $("chkPxForward").checked = Boolean(s.proxy?.forward);
+    if (s.max_slew_u16_per_sec && document.activeElement !== $("slewLimit")) {
+      const sv = Math.round(s.max_slew_u16_per_sec);
+      $("slewLimit").value = sv;
+      const mms = Math.round((sv / 65535) * 512.7);
+      $("valSlewLimit").textContent = `${sv.toLocaleString()} u16/s (~${mms} mm/s)`;
+    }
 
     // 3D viewport + HUD
     drawHexapod(s);
@@ -574,8 +611,70 @@
     // Click transport pill to jump straight to Transport & FlyPT tab
     $("pillTransport").addEventListener("click", () => switchTab("transport"));
 
+    // Master Hardware ARM / DISARM toggle
+    $("btnArm").addEventListener("click", () => {
+      if (!serverState || serverState.transport === "sim") {
+        switchTab("transport");
+        showToast("Currently in Simulation mode — switch transport to UDP or USB CDC in Tab 4 to arm hardware.");
+        return;
+      }
+      if (serverState.armed) {
+        api("/api/safety", { armed: false });
+      } else {
+        const ok = window.confirm(
+          `ARM REAL HARDWARE OUTPUT (${serverState.transport.toUpperCase()})?\n\n` +
+          "This enables motion commands to the Dragonfly rig.\n" +
+          "Confirm the area is clear and a physical AC mains cutoff is within reach."
+        );
+        if (ok) api("/api/safety", { armed: true });
+      }
+    });
+
+    // Detached Bench Mode unlock toggle
+    $("chkBenchMode").addEventListener("change", (e) => {
+      const wantOn = e.target.checked;
+      if (wantOn && serverState && serverState.transport !== "sim") {
+        const ok = window.confirm(
+          "Enable Detached Bench Mode on REAL HARDWARE?\n\n" +
+          "Single-axis commands can RACK or BEND an assembled hexapod.\n" +
+          "Only enable this when testing a mechanically detached actuator."
+        );
+        if (!ok) {
+          e.target.checked = false;
+          return;
+        }
+      }
+      api("/api/safety", { detached_bench_mode: wantOn });
+    });
+
+    // Slew-rate limiter slider
+    $("slewLimit").addEventListener("input", () => {
+      const sv = parseInt($("slewLimit").value, 10);
+      const mms = Math.round((sv / 65535) * 512.7);
+      $("valSlewLimit").textContent = `${sv.toLocaleString()} u16/s (~${mms} mm/s)`;
+    });
+    $("slewLimit").addEventListener("change", () => {
+      api("/api/safety", { max_slew_u16_per_sec: parseInt($("slewLimit").value, 10) });
+    });
+
     // Topbar Power
-    $("btnLift").addEventListener("click", () => api("/api/power", { action: "lift" }));
+    $("btnLift").addEventListener("click", () => {
+      if (serverState && serverState.transport !== "sim") {
+        if (!serverState.armed) {
+          showToast("Blocked P3 Lift: Hardware is DISARMED. Click DISARMED pill to arm first.");
+          return;
+        }
+        const ok = window.confirm(
+          "Send P3 LIFT to REAL HARDWARE?\n\n" +
+          "Confirm:\n" +
+          "• All 6 actuators are mechanically attached (including Axis 6!)\n" +
+          "• Area around the platform is clear\n" +
+          "• Physical AC E-stop / breaker is within reach"
+        );
+        if (!ok) return;
+      }
+      api("/api/power", { action: "lift" });
+    });
     $("btnPark").addEventListener("click", () => api("/api/power", { action: "park" }));
     $("btnPause").addEventListener("click", () => api("/api/power", { action: "pause" }));
     $("btnResume").addEventListener("click", () => api("/api/power", { action: "resume" }));
@@ -616,7 +715,7 @@
           if (serverState?.transport === "sim") {
             await api("/api/power", { action: "lift" });
           } else {
-            showToast("Rig is not lifted — click P3 Lift [L] first before starting a wave.");
+            showToast("Rig is not lifted — ARM hardware and click P3 Lift first before starting a wave.");
             return;
           }
         }
@@ -640,7 +739,7 @@
     // Tuning presets
     $("btnTuneSafe").addEventListener("click", () => {
       pushUndo();
-      api("/api/tuning", { vel_limit: 50, accel: 50, gain: 50, response: 50, rpm_gain: 0, travel: 50 });
+      api("/api/tuning", { vel_limit: 40, accel: 40, gain: 50, response: 50, rpm_gain: 0, travel: 40 });
     });
     $("btnTuneFull").addEventListener("click", () => {
       pushUndo();

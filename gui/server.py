@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """
-Dragonfly Mission Control — Local Web GUI Backend for the Insecta Tech Dragonfly 6-DOF Rig.
+Dragonfly Mission Control — Safety-Hardened Local Web GUI Backend for the Insecta Tech Dragonfly 6-DOF Rig.
 
-Zero external Python dependencies required for the web server, UDP, and USB CDC control.
-Automatically uses the legacy odrive==0.4.12 venv (/tmp/odrive04-venv) when available for
-deep Fibre v0.1 calibration and live hand-spin encoder monitoring.
-
-Usage:
-    python3 gui/server.py --port 8765
+Safety interlocks enforced in the backend (independent of browser UI):
+  1. Hardware starts DISARMED whenever switching to UDP or USB CDC (read-only queries + Park/E-Stop only).
+  2. Mandatory slew-rate limiter smooths all outgoing actuator targets (prevents instantaneous step jumps).
+  3. Individual axis override (/api/axes), axis_sweep, and single-motor 'x' moves are BLOCKED on real
+     hardware unless detached_bench_mode is explicitly enabled (prevents racking an assembled hexapod).
+  4. E-STOP immediately disarms hardware, kills waves & proxy forwarding, and transmits 5x redundant stop frames.
+  5. Dead-man watchdog halts waves/streaming if all browser SSE clients disconnect for >2.0 s.
+  6. Exact Base.png / Platform.png clockwise Stewart platform inverse kinematics (+Y = Forward / Power Socket).
 """
 
 from __future__ import annotations
@@ -23,7 +25,6 @@ import select
 import signal
 import socket
 import subprocess
-import sys
 import termios
 import threading
 import time
@@ -37,79 +38,121 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 GUI_DIR = Path(__file__).resolve().parent
 LEGACY_PY = Path("/tmp/odrive04-venv/bin/python3.11")
 
+READONLY_QUERY_ALLOWLIST = {"c8", "C 8 0", "C 8 1", "C 7 0", "C 7 1"}
+
 
 # ---------------------------------------------------------------------------
-# 6-DOF Stewart Platform Inverse Kinematics (DragonFly.Mover geometry)
-# L1=1030, L2=125 (base), L3=125, L4=1030 (platform), Middle=1025, Range=200
+# Exact 6-DOF Stewart Platform Inverse Kinematics (Base.png + Platform.png)
+# Coordinate frame: +X = Right, +Y = Forward (Dash / Power Socket), +Z = Up
+# L1=1030 (long), L2=125 (short), L3=125 (short), L4=1030 (long), Middle=1025, Range=200
 # ---------------------------------------------------------------------------
 
-def _hexapod_anchors(long_span: float, short_span: float, phase_offset_deg: float) -> list[tuple[float, float, float]]:
-    """Compute 6 anchor (x, y, 0) coordinates on a symmetric 3-arm hexapod ring."""
-    # Circumradius R and half-angle alpha between paired joints on one arm:
-    # Each of the 3 arms sits 120 deg apart; pairs are +/- alpha around arm center.
-    # short_span = 2*R*sin(alpha), long_span = 2*R*sin(60 deg - alpha)
-    # Solve tan(alpha) = (s / l) * sin(60) / (1 + (s / l) * cos(60))
+def _ring_geometry(long_span: float, short_span: float) -> tuple[float, float]:
+    """Return (circumradius_mm, half_pair_angle_rad) for a symmetric 3-arm hexapod ring."""
     ratio = short_span / max(long_span, 1.0)
     s60 = math.sin(math.radians(60.0))
     c60 = math.cos(math.radians(60.0))
     alpha = math.atan2(ratio * s60, 1.0 + ratio * c60)
-    r = short_span / (2.0 * math.sin(alpha))
-    pts: list[tuple[float, float, float]] = []
-    # Axis 1-2: Rear arm (180 deg), Axis 3-4: Front-Right (-60 deg), Axis 5-6: Front-Left (+60 deg)
-    arm_angles = [180.0, -60.0, 60.0]
-    for arm_deg in arm_angles:
-        base_rad = math.radians(arm_deg + phase_offset_deg)
-        pts.append((r * math.cos(base_rad - alpha), r * math.sin(base_rad - alpha), 0.0))
-        pts.append((r * math.cos(base_rad + alpha), r * math.sin(base_rad + alpha), 0.0))
-    return pts
+    radius = short_span / (2.0 * math.sin(alpha))
+    return radius, alpha
 
 
-BASE_PTS = _hexapod_anchors(1030.0, 125.0, 0.0)
-# Platform joints are rotated 60 deg relative to base arms (standard Stewart platform)
-PLAT_PTS = _hexapod_anchors(1030.0, 125.0, 60.0)
-# Pair platform joints so each actuator connects base[i] -> plat[(i+5)%6] or closest neighbor
-_PLAT_ORDERED = [PLAT_PTS[5], PLAT_PTS[0], PLAT_PTS[1], PLAT_PTS[2], PLAT_PTS[3], PLAT_PTS[4]]
+def _pt_deg(radius: float, deg: float) -> tuple[float, float, float]:
+    rad = math.radians(deg)
+    return (radius * math.cos(rad), radius * math.sin(rad), 0.0)
+
+
+def _build_dragonfly_anchors() -> tuple[list[tuple[float, float, float]], list[tuple[float, float, float]]]:
+    """
+    Match Base.png and Platform.png exactly:
+      Base arms (CW around +Y = 90 deg Forward / Power Socket):
+        Front (+90 deg):      Axis 1 (left, 90+a),   Axis 2 (right, 90-a)
+        Rear-Right (-30 deg): Axis 3 (front, -30+a), Axis 4 (rear, -30-a)
+        Rear-Left (-150 deg): Axis 5 (rear, -150+a), Axis 6 (front, -150-a)
+      Platform mounts (rotated 60 deg):
+        Front-Left Wing (+150 deg):  Axis 1 (150-b), Axis 6 (150+b)
+        Front-Right Wing (+30 deg):  Axis 2 (30+b),  Axis 3 (30-b)
+        Rear Tail (-90 deg):         Axis 4 (-90+b), Axis 5 (-90-b)
+    """
+    rb, a_rad = _ring_geometry(1030.0, 125.0)
+    rp, b_rad = _ring_geometry(1030.0, 125.0)
+    a = math.degrees(a_rad)
+    b = math.degrees(b_rad)
+
+    base = [
+        _pt_deg(rb, 90.0 + a),    # Axis 1: Front-Left (Power Socket arm)
+        _pt_deg(rb, 90.0 - a),    # Axis 2: Front-Right (Power Socket arm)
+        _pt_deg(rb, -30.0 + a),   # Axis 3: Rear-Right arm (front side)
+        _pt_deg(rb, -30.0 - a),   # Axis 4: Rear-Right arm (rear side)
+        _pt_deg(rb, -150.0 + a),  # Axis 5: Rear-Left arm (rear side)
+        _pt_deg(rb, -150.0 - a),  # Axis 6: Rear-Left arm (front side)
+    ]
+    plat = [
+        _pt_deg(rp, 150.0 - b),   # Axis 1: Front-Left wing (front side)
+        _pt_deg(rp, 30.0 + b),    # Axis 2: Front-Right wing (front side)
+        _pt_deg(rp, 30.0 - b),    # Axis 3: Front-Right wing (rear side)
+        _pt_deg(rp, -90.0 + b),   # Axis 4: Rear tail (right side)
+        _pt_deg(rp, -90.0 - b),   # Axis 5: Rear tail (left side)
+        _pt_deg(rp, 150.0 + b),   # Axis 6: Front-Left wing (rear side)
+    ]
+    return base, plat
+
+
+BASE_PTS, PLAT_PTS = _build_dragonfly_anchors()
 NOMINAL_LENGTH = 1025.0
-HALF_STROKE_MM = 200.0  # DragonFly.Mover Range=200 -> +/-200 mm around Middle=1025 mm
+HALF_STROKE_MM = 200.0
 
 
 def _nominal_z() -> float:
-    b0 = BASE_PTS[0]
-    p0 = _PLAT_ORDERED[0]
-    dx = p0[0] - b0[0]
-    dy = p0[1] - b0[1]
-    d2 = dx * dx + dy * dy
-    return math.sqrt(max(100.0, NOMINAL_LENGTH * NOMINAL_LENGTH - d2))
+    dx = PLAT_PTS[0][0] - BASE_PTS[0][0]
+    dy = PLAT_PTS[0][1] - BASE_PTS[0][1]
+    return math.sqrt(max(100.0, NOMINAL_LENGTH * NOMINAL_LENGTH - (dx * dx + dy * dy)))
 
 
 NOMINAL_Z = _nominal_z()
 
+# Conservative hard pose clamps (protects U-joints / pushrods)
+POSE_LIMITS = {
+    "surge": (-100.0, 100.0),
+    "sway": (-100.0, 100.0),
+    "heave": (-120.0, 120.0),
+    "roll": (-14.0, 14.0),
+    "pitch": (-14.0, 14.0),
+    "yaw": (-16.0, 16.0),
+}
+
 
 def compute_ik(pose: dict[str, float]) -> dict[str, Any]:
     """
-    Compute 6 actuator lengths (mm) and 16-bit Insecta targets (0..65535) from 6-DOF pose:
-      surge, sway, heave in mm; roll, pitch, yaw in degrees.
+    Compute 6 actuator lengths (mm) and 16-bit targets (0..65535) for Base.png / Platform.png:
+      +sway = +X (Right), +surge = +Y (Forward), +heave = +Z (Up)
+      +pitch = nose (+Y) UP (rotation about +X)
+      +roll  = right (+X) DOWN / left (+X<0) UP (rotation about +Y)
+      +yaw   = CCW looking from above (rotation about +Z)
     """
-    sx = float(pose.get("surge", 0.0))
-    sy = float(pose.get("sway", 0.0))
-    sz = float(pose.get("heave", 0.0))
-    rx = math.radians(float(pose.get("roll", 0.0)))
-    ry = math.radians(float(pose.get("pitch", 0.0)))
-    rz = math.radians(float(pose.get("yaw", 0.0)))
+    tx = max(POSE_LIMITS["sway"][0], min(POSE_LIMITS["sway"][1], float(pose.get("sway", 0.0))))
+    ty = max(POSE_LIMITS["surge"][0], min(POSE_LIMITS["surge"][1], float(pose.get("surge", 0.0))))
+    tz = max(POSE_LIMITS["heave"][0], min(POSE_LIMITS["heave"][1], float(pose.get("heave", 0.0))))
 
-    cx, sx_r = math.cos(rx), math.sin(rx)
-    cy, sy_r = math.cos(ry), math.sin(ry)
-    cz, sz_r = math.cos(rz), math.sin(rz)
+    # +pitch lifts +Y (nose up) -> +rx about +X maps (0, +y, 0) -> (0, y*cos, +y*sin)
+    rx = math.radians(max(POSE_LIMITS["pitch"][0], min(POSE_LIMITS["pitch"][1], float(pose.get("pitch", 0.0)))))
+    # +roll drops +X (right down) -> +ry about +Y maps (+x, 0, 0) -> (x*cos, 0, -x*sin)
+    ry = math.radians(max(POSE_LIMITS["roll"][0], min(POSE_LIMITS["roll"][1], float(pose.get("roll", 0.0)))))
+    rz = math.radians(max(POSE_LIMITS["yaw"][0], min(POSE_LIMITS["yaw"][1], float(pose.get("yaw", 0.0)))))
+
+    cx, sx = math.cos(rx), math.sin(rx)
+    cy, sy = math.cos(ry), math.sin(ry)
+    cz, sz = math.cos(rz), math.sin(rz)
 
     # R = Rz * Ry * Rx
     r00 = cz * cy
-    r01 = cz * sy_r * sx_r - sz_r * cx
-    r02 = cz * sy_r * cx + sz_r * sx_r
-    r10 = sz_r * cy
-    r11 = sz_r * sy_r * sx_r + cz * cx
-    r12 = sz_r * sy_r * cx - cz * sx_r
-    r20 = -sy_r
-    r21 = cy * sx_r
+    r01 = cz * sy * sx - sz * cx
+    r02 = cz * sy * cx + sz * sx
+    r10 = sz * cy
+    r11 = sz * sy * sx + cz * cx
+    r12 = sz * sy * cx - cz * sx
+    r20 = -sy
+    r21 = cy * sx
     r22 = cy * cx
 
     lengths_mm: list[float] = []
@@ -118,10 +161,10 @@ def compute_ik(pose: dict[str, float]) -> dict[str, Any]:
     clamped = False
 
     for i in range(6):
-        px, py, pz = _PLAT_ORDERED[i]
-        wx = r00 * px + r01 * py + r02 * pz + sx
-        wy = r10 * px + r11 * py + r12 * pz + sy
-        wz = r20 * px + r21 * py + r22 * pz + NOMINAL_Z + sz
+        px, py, pz = PLAT_PTS[i]
+        wx = r00 * px + r01 * py + r02 * pz + tx
+        wy = r10 * px + r11 * py + r12 * pz + ty
+        wz = r20 * px + r21 * py + r22 * pz + NOMINAL_Z + tz
         plat_world.append([round(wx, 2), round(wy, 2), round(wz, 2)])
 
         bx, by, bz = BASE_PTS[i]
@@ -196,13 +239,17 @@ def parse_insecta_reply(line: str) -> dict[str, Any] | None:
 
 
 # ---------------------------------------------------------------------------
-# Hardware Transports (UDP Broadcast, USB CDC Serial, Dry-Run Sim)
+# Hardware Controller With Safety Interlocks & Slew-Rate Limiter
 # ---------------------------------------------------------------------------
 
 class RigController:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self.transport = "sim"  # sim | udp | cdc
+        self.armed = False  # Hardware motion output interlock (ALWAYS False on hardware select & after E-STOP)
+        self.detached_bench_mode = False  # Required to allow single-axis override / axis_sweep / 'x' on real HW
+        self.max_slew_u16_per_sec = 10000.0  # ~78 mm/s max slew ramp — prevents sudden step jumps!
+
         self.udp_target_ip = "255.255.255.255"
         self.udp_port = 20108
         self.udp_bind_ip = "0.0.0.0"
@@ -213,20 +260,21 @@ class RigController:
         self.power_state = "PARKED"  # PARKED | LIFTED | PAUSED | ESTOPPED
         self.pose = {"surge": 0.0, "sway": 0.0, "heave": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}
         self.axis_override = False
-        self.axes_u16 = [32767] * 6
+        self.target_axes_u16 = [32767] * 6
+        self.output_axes_u16 = [32767.0] * 6  # Slew-limited actual transmitted targets
         self.tuning = {
-            "vel_limit": 50,
-            "accel": 50,
+            "vel_limit": 40,
+            "accel": 40,
             "gain": 50,
             "response": 50,
             "rpm_gain": 0,
-            "travel": 50,
+            "travel": 40,
         }
         self.tactile = {"rpm": 0, "throttle": 0.0, "bumps": [0.0, 0.0, 0.0, 0.0]}
         self.stream_hz = 20.0
         self.streaming = False
 
-        self.wave = {"mode": "off", "amplitude": 0.35, "freq_hz": 0.35, "t0": 0.0}
+        self.wave = {"mode": "off", "amplitude": 0.30, "freq_hz": 0.30, "t0": 0.0}
 
         # Wire log ring buffer
         self.wire_log: list[dict[str, Any]] = []
@@ -236,7 +284,7 @@ class RigController:
         self.proxy_running = False
         self.proxy_listen_port = 20109
         self.proxy_forward = False
-        self.proxy_scale = 0.5  # 50% safe travel scaling default
+        self.proxy_scale = 0.5
         self.proxy_packets = 0
         self.proxy_last_frame = ""
         self._proxy_thread: threading.Thread | None = None
@@ -253,15 +301,30 @@ class RigController:
         # Calibration job state
         self.cal_status: dict[str, Any] = {"running": False, "log": [], "result": None}
 
-        # SSE subscribers
+        # SSE subscribers & dead-man watchdog
         self.subscribers: list[queue.Queue] = []
+        self._last_client_seen = time.monotonic()
 
-        # Background motion/stream thread
         self._stop_event = threading.Event()
         self._worker = threading.Thread(target=self._loop, daemon=True)
         self._worker.start()
 
-    # -- Logging & SSE --
+    # -- Safety Interlock Helpers --
+
+    def require_motion_armed(self, action_name: str) -> None:
+        if self.transport != "sim" and not self.armed:
+            raise PermissionError(
+                f"Blocked '{action_name}': Hardware is DISARMED. Click ARM HARDWARE before commanding motion."
+            )
+
+    def require_bench_mode_if_hw(self, action_name: str) -> None:
+        if self.transport != "sim":
+            self.require_motion_armed(action_name)
+            if not self.detached_bench_mode:
+                raise PermissionError(
+                    f"Blocked '{action_name}': Single-axis motion can rack/bend an assembled hexapod. "
+                    "Enable 'Detached Bench Mode' only when testing a mechanically disconnected actuator."
+                )
 
     def log_wire(self, direction: str, payload: str, parsed: dict[str, Any] | None = None) -> None:
         entry = {
@@ -280,10 +343,14 @@ class RigController:
     def get_snapshot(self) -> dict[str, Any]:
         with self.lock:
             ik = compute_ik(self.pose)
-            axes = list(self.axes_u16) if self.axis_override else ik["u16"]
+            tgt = list(self.target_axes_u16) if self.axis_override else ik["u16"]
+            out_int = [int(round(v)) for v in self.output_axes_u16]
             return {
                 "ts": round(time.time(), 3),
                 "transport": self.transport,
+                "armed": self.armed,
+                "detached_bench_mode": self.detached_bench_mode,
+                "max_slew_u16_per_sec": self.max_slew_u16_per_sec,
                 "udp_target_ip": self.udp_target_ip,
                 "udp_port": self.udp_port,
                 "udp_bind_ip": self.udp_bind_ip,
@@ -292,7 +359,8 @@ class RigController:
                 "power_state": self.power_state,
                 "pose": dict(self.pose),
                 "axis_override": self.axis_override,
-                "axes_u16": axes,
+                "target_axes_u16": tgt,
+                "axes_u16": out_int if self.power_state == "LIFTED" else tgt,
                 "ik": ik,
                 "tuning": dict(self.tuning),
                 "tactile": {
@@ -370,6 +438,14 @@ class RigController:
         with self.lock:
             self.close_cdc()
             self.close_udp()
+            # ALWAYS disarm & stop motion whenever switching transports!
+            self.armed = False
+            self.detached_bench_mode = False
+            self.wave["mode"] = "off"
+            self.streaming = False
+            self.proxy_forward = False
+            self.power_state = "PARKED"
+            self.output_axes_u16 = [32767.0] * 6
             self.transport = mode
             if udp_ip:
                 self.udp_target_ip = udp_ip
@@ -387,7 +463,7 @@ class RigController:
                 sock.bind((self.udp_bind_ip, 0))
                 sock.setblocking(False)
                 self.udp_sock = sock
-                self.log_wire("SYS", f"UDP transport ready -> {self.udp_target_ip}:{self.udp_port} (bind {self.udp_bind_ip})")
+                self.log_wire("SYS", f"UDP ready (DISARMED) -> {self.udp_target_ip}:{self.udp_port} (bind {self.udp_bind_ip})")
             elif mode == "cdc":
                 if not self.cdc_port:
                     ports = sorted(glob.glob("/dev/cu.usbmodem*"))
@@ -401,11 +477,30 @@ class RigController:
                 attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
                 termios.tcsetattr(fd, termios.TCSANOW, attrs)
                 self.cdc_fd = fd
-                self.log_wire("SYS", f"USB CDC serial open -> {self.cdc_port}")
+                self.log_wire("SYS", f"USB CDC open (DISARMED, read-only until armed) -> {self.cdc_port}")
             else:
                 self.log_wire("SYS", "Simulation / Dry-Run mode active (no hardware output)")
         self.broadcast_state()
-        return {"ok": True, "transport": self.transport, "cdc_port": self.cdc_port}
+        return {"ok": True, "transport": self.transport, "armed": self.armed, "cdc_port": self.cdc_port}
+
+    def set_safety(self, armed: bool | None = None, detached_bench_mode: bool | None = None,
+                   max_slew: float | None = None) -> dict[str, Any]:
+        with self.lock:
+            if armed is not None:
+                self.armed = bool(armed)
+                if not self.armed:
+                    self.wave["mode"] = "off"
+                    self.streaming = False
+                    self.proxy_forward = False
+                    self.detached_bench_mode = False
+                self.log_wire("SYS", f"Hardware output {'ARMED' if self.armed else 'DISARMED'}")
+            if detached_bench_mode is not None:
+                self.detached_bench_mode = bool(detached_bench_mode)
+                self.log_wire("SYS", f"Detached Bench Mode: {'ON' if self.detached_bench_mode else 'OFF'}")
+            if max_slew is not None:
+                self.max_slew_u16_per_sec = max(2000.0, min(25000.0, float(max_slew)))
+        self.broadcast_state()
+        return {"ok": True, "armed": self.armed, "detached_bench_mode": self.detached_bench_mode}
 
     def send_raw(self, line: str, expect_reply: bool = False, quiet: bool = False) -> list[str]:
         """Send one CR-terminated ASCII command over active transport."""
@@ -486,45 +581,71 @@ class RigController:
     def power_command(self, action: str) -> dict[str, Any]:
         with self.lock:
             if action == "estop":
+                # ALWAYS permitted — disarms hardware, kills all motion, blasts 5x stop frames!
+                self.armed = False
+                self.detached_bench_mode = False
                 self.wave["mode"] = "off"
                 self.streaming = False
                 self.proxy_forward = False
                 self.power_state = "ESTOPPED"
-                # P 1 (immediate freeze) on ODrive UART + P2 if UDP bridge
                 cmd = "P 1" if self.transport == "cdc" else "P2"
-                self.send_raw(cmd)
+                for i in range(5):
+                    self.send_raw(cmd, quiet=(i > 0))
+                    if self.transport != "sim":
+                        time.sleep(0.03)
+                self.log_wire("SYS", "E-STOP EXECUTED (5x stop sent, hardware DISARMED)")
             elif action == "park":
+                # ALWAYS permitted even when disarmed (safe direction)
                 self.wave["mode"] = "off"
                 self.streaming = False
                 self.power_state = "PARKED"
                 cmd = "P 2" if self.transport == "cdc" else "P2"
-                self.send_raw(cmd)
-            elif action == "lift":
-                self.power_state = "LIFTED"
-                cmd = "P 3" if self.transport == "cdc" else "P3"
-                self.send_raw(cmd)
+                for i in range(3):
+                    self.send_raw(cmd, quiet=(i > 0))
+                    if self.transport != "sim":
+                        time.sleep(0.03)
             elif action == "pause":
+                # ALWAYS permitted even when disarmed (safe direction)
                 self.wave["mode"] = "off"
                 self.streaming = False
                 self.power_state = "PAUSED"
                 self.send_raw("P 1")
+            elif action == "lift":
+                self.require_motion_armed("P3 Lift")
+                self.pose = {"surge": 0.0, "sway": 0.0, "heave": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}
+                self.axis_override = False
+                self.target_axes_u16 = [32767] * 6
+                self.output_axes_u16 = [32767.0] * 6
+                self.power_state = "LIFTED"
+                cmd = "P 3" if self.transport == "cdc" else "P3"
+                self.send_raw(cmd)
             elif action == "resume":
+                self.require_motion_armed("P0 Resume")
                 self.power_state = "LIFTED"
                 self.send_raw("P 0")
             else:
                 raise ValueError(f"Unknown power action: {action}")
         self.broadcast_state()
-        return {"ok": True, "power_state": self.power_state}
+        return {"ok": True, "power_state": self.power_state, "armed": self.armed}
 
-    def send_motion_frame(self, quiet: bool = True) -> None:
+    def _step_slew_and_send(self, dt: float, quiet: bool = True) -> None:
         with self.lock:
             if self.power_state != "LIFTED":
                 return
-            axes = list(self.axes_u16) if self.axis_override else compute_ik(self.pose)["u16"]
+            if self.transport != "sim" and not self.armed:
+                return
+            target = list(self.target_axes_u16) if self.axis_override else compute_ik(self.pose)["u16"]
+            max_step = self.max_slew_u16_per_sec * max(0.005, min(0.2, dt))
+            for i in range(6):
+                diff = float(target[i]) - self.output_axes_u16[i]
+                if abs(diff) <= max_step:
+                    self.output_axes_u16[i] = float(target[i])
+                else:
+                    self.output_axes_u16[i] += math.copysign(max_step, diff)
+            axes = [max(0, min(65535, int(round(v)))) for v in self.output_axes_u16]
             t = self.tuning
             tac = self.tactile
             if self.transport in ("udp", "sim"):
-                # Full 14-value DragonFly UDP bridge frame
                 rpm14 = max(0, min(16383, int(tac["rpm"])))
                 acc100 = max(0, min(100, int(round(tac["throttle"] * 100.0))))
                 frame = (
@@ -534,67 +655,88 @@ class RigController:
                 )
                 self.send_raw(frame, expect_reply=False, quiet=quiet)
             elif self.transport == "cdc":
-                # Direct ODrive UART4/CDC format: A <1..6> <u16>
                 for idx, val in enumerate(axes, start=1):
                     self.send_raw(f"A {idx} {val}", expect_reply=False, quiet=quiet)
 
     def push_tuning(self) -> None:
         with self.lock:
+            if self.transport != "sim" and not self.armed:
+                return
             t = self.tuning
             if self.transport == "cdc":
                 cmd = f"G 0 {t['vel_limit']} {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
                 self.send_raw(cmd)
-            elif self.power_state == "LIFTED":
-                self.send_motion_frame(quiet=False)
 
     def push_tactile(self) -> None:
         with self.lock:
+            if self.transport != "sim" and not self.armed:
+                return
             tac = self.tactile
             if self.transport == "cdc":
                 self.send_raw(f"T 48 {tac['rpm']} 0 0 0")
                 self.send_raw(f"E2 {tac['throttle']:.3f}")
                 b = tac["bumps"]
                 self.send_raw(f"T 100 {b[0]:.3f} {b[1]:.3f} {b[2]:.3f} {b[3]:.3f}")
-            elif self.power_state == "LIFTED":
-                self.send_motion_frame(quiet=False)
 
-    # -- Background Loop (Wave Generator + Streaming + SSE Push) --
+    # -- Background Loop (Dead-Man Watchdog + Wave Envelope + Slew-Limited Streaming) --
 
     def _loop(self) -> None:
         last_sse = 0.0
-        last_stream = 0.0
+        last_stream = time.monotonic()
         while not self._stop_event.is_set():
             now = time.monotonic()
             should_stream = False
             with self.lock:
+                # Dead-man watchdog: if browser disconnects while active on real hardware, freeze!
+                if self.subscribers:
+                    self._last_client_seen = now
+                elif (self.transport != "sim" and self.armed and
+                      (self.wave["mode"] != "off" or self.streaming) and
+                      (now - self._last_client_seen) > 2.0):
+                    self.wave["mode"] = "off"
+                    self.streaming = False
+                    self.power_state = "PAUSED"
+                    self.send_raw("P 1")
+                    self.log_wire("ERR", "DEAD-MAN WATCHDOG: No browser client for 2s -> sent P 1 Freeze")
+
                 mode = self.wave["mode"]
                 if mode != "off" and self.power_state == "LIFTED":
-                    dt = now - self.wave["t0"]
-                    amp = max(0.0, min(1.0, float(self.wave["amplitude"])))
-                    w = 2.0 * math.pi * max(0.05, min(2.0, float(self.wave["freq_hz"])))
-                    s = math.sin(w * dt)
-                    c = math.cos(w * dt)
+                    dt_wave = now - self.wave["t0"]
+                    # Smooth 1.5s soft-start envelope prevents initial step jumps (especially cos(0)!)
+                    env = min(1.0, max(0.0, dt_wave / 1.5))
+                    amp = max(0.0, min(1.0, float(self.wave["amplitude"]))) * env
+                    w = 2.0 * math.pi * max(0.05, min(1.2, float(self.wave["freq_hz"])))
+                    s = math.sin(w * dt_wave)
+                    c = math.cos(w * dt_wave)
                     self.axis_override = False
                     if mode == "heave_sine":
-                        self.pose = {"surge": 0, "sway": 0, "heave": s * 80.0 * amp, "roll": 0, "pitch": 0, "yaw": 0}
+                        self.pose = {"surge": 0, "sway": 0, "heave": s * 70.0 * amp, "roll": 0, "pitch": 0, "yaw": 0}
                     elif mode == "roll_rock":
-                        self.pose = {"surge": 0, "sway": 0, "heave": 0, "roll": s * 10.0 * amp, "pitch": 0, "yaw": 0}
+                        self.pose = {"surge": 0, "sway": 0, "heave": 0, "roll": s * 8.0 * amp, "pitch": 0, "yaw": 0}
                     elif mode == "pitch_nod":
-                        self.pose = {"surge": 0, "sway": 0, "heave": 0, "roll": 0, "pitch": s * 10.0 * amp, "yaw": 0}
+                        self.pose = {"surge": 0, "sway": 0, "heave": 0, "roll": 0, "pitch": s * 8.0 * amp, "yaw": 0}
                     elif mode == "circle_orbit":
-                        self.pose = {"surge": c * 60.0 * amp, "sway": s * 60.0 * amp, "heave": 0, "roll": s * 6.0 * amp, "pitch": c * 6.0 * amp, "yaw": 0}
+                        self.pose = {"surge": c * 50.0 * amp, "sway": s * 50.0 * amp, "heave": 0, "roll": s * 5.0 * amp, "pitch": c * 5.0 * amp, "yaw": 0}
                     elif mode == "axis_sweep":
-                        self.axis_override = True
-                        active = int(dt * 0.5) % 6
-                        self.axes_u16 = [32767] * 6
-                        self.axes_u16[active] = int(32767 + s * 12000 * amp)
+                        if self.transport == "sim" or self.detached_bench_mode:
+                            self.axis_override = True
+                            active = int(dt_wave * 0.5) % 6
+                            self.target_axes_u16 = [32767] * 6
+                            self.target_axes_u16[active] = int(32767 + s * 10000 * amp)
+                        else:
+                            self.wave["mode"] = "off"
                     should_stream = True
                 elif self.streaming and self.power_state == "LIFTED":
                     should_stream = True
-                interval = 1.0 / max(5.0, min(100.0, float(self.stream_hz)))
+                elif self.power_state == "LIFTED" and (self.transport == "sim" or self.armed):
+                    # Keep slewing smoothly toward target whenever slider moved until caught up
+                    tgt = list(self.target_axes_u16) if self.axis_override else compute_ik(self.pose)["u16"]
+                    if any(abs(tgt[i] - self.output_axes_u16[i]) > 2.0 for i in range(6)):
+                        should_stream = True
+                interval = 1.0 / max(5.0, min(60.0, float(self.stream_hz)))
 
             if should_stream and (now - last_stream) >= interval:
-                self.send_motion_frame(quiet=True)
+                self._step_slew_and_send(now - last_stream, quiet=True)
                 last_stream = now
 
             if (now - last_sse) >= 0.08:
@@ -606,6 +748,8 @@ class RigController:
     # -- FlyPT Mover UDP Relay Proxy --
 
     def start_proxy(self, listen_port: int, forward: bool, scale: float) -> dict[str, Any]:
+        if forward:
+            self.require_motion_armed("FlyPT Live Proxy Forward")
         self.stop_proxy()
         with self.lock:
             self.proxy_listen_port = int(listen_port)
@@ -628,6 +772,7 @@ class RigController:
             with self.lock:
                 self.proxy_running = True
             self.log_wire("SYS", f"FlyPT UDP proxy listening on 0.0.0.0:{self.proxy_listen_port}")
+            last_pkt = time.monotonic()
             try:
                 while not self._proxy_stop.is_set():
                     r, _, _ = select.select([sock], [], [], 0.1)
@@ -637,13 +782,15 @@ class RigController:
                     text = data.decode("ascii", "ignore").strip()
                     if not text:
                         continue
+                    now_p = time.monotonic()
+                    dt_p = max(0.005, min(0.2, now_p - last_pkt))
+                    last_pkt = now_p
                     with self.lock:
                         self.proxy_packets += 1
                         self.proxy_last_frame = text
-                        fwd = self.proxy_forward
+                        fwd = self.proxy_forward and (self.transport == "sim" or self.armed)
                         sc = self.proxy_scale
                         estopped = self.power_state == "ESTOPPED"
-                        # Parse A <6 axes> ... to update live 3D visualizer
                         parts = text.split()
                         if len(parts) >= 7 and parts[0] == "A":
                             try:
@@ -653,13 +800,28 @@ class RigController:
                                     for v in raw_axes
                                 ]
                                 self.axis_override = True
-                                self.axes_u16 = scaled
+                                self.target_axes_u16 = scaled
                                 if fwd and not estopped:
-                                    parts[1:7] = [str(v) for v in scaled]
+                                    # Slew-limit forwarded FlyPT frames too (prevents violent jump on game alt-tab!)
+                                    max_step = self.max_slew_u16_per_sec * dt_p
+                                    for i in range(6):
+                                        diff = float(scaled[i]) - self.output_axes_u16[i]
+                                        if abs(diff) <= max_step:
+                                            self.output_axes_u16[i] = float(scaled[i])
+                                        else:
+                                            self.output_axes_u16[i] += math.copysign(max_step, diff)
+                                    parts[1:7] = [str(max(0, min(65535, int(round(v))))) for v in self.output_axes_u16]
                                     self.send_raw(" ".join(parts), quiet=True)
                             except ValueError:
                                 pass
                         elif text in ("P3", "P2", "P 3", "P 2", "P 1", "P 0") and fwd and not estopped:
+                            if text in ("P3", "P 3"):
+                                self.power_state = "LIFTED"
+                                self.output_axes_u16 = [32767.0] * 6
+                            elif text in ("P2", "P 2"):
+                                self.power_state = "PARKED"
+                            elif text in ("P 1",):
+                                self.power_state = "PAUSED"
                             self.send_raw(text)
             finally:
                 sock.close()
@@ -686,7 +848,6 @@ class RigController:
         self.stop_spin_monitor()
         if not LEGACY_PY.exists():
             raise RuntimeError(f"Legacy ODrive 0.4.12 venv not found at {LEGACY_PY}")
-        # Close CDC handle first so USB isn't contended
         with self.lock:
             self.close_cdc()
             self.spin_board = board
@@ -794,8 +955,12 @@ while time.monotonic() < deadline:
 print(f"Calibration finished: state={{ax.current_state}} err={{hex(ax.error)}} m_err={{hex(ax.motor.error)}} e_err={{hex(ax.encoder.error)}}", flush=True)
 if ax.error != 0 or not ax.motor.is_calibrated or not ax.encoder.is_ready:
     raise RuntimeError(f"Calibration failed: err={{hex(ax.error)}} m={{hex(ax.motor.error)}} e={{hex(ax.encoder.error)}}")
-print(f"Measured R={{ax.motor.config.phase_resistance:.5f}} Ohm, L={{ax.motor.config.phase_inductance*1e6:.2f}} uH, offset={{ax.encoder.config.offset}}", flush=True)
-# Fix Jon's July 2021 PDF typo: set BOTH motor AND encoder pre_calibrated = True!
+r_val = ax.motor.config.phase_resistance
+l_uh = ax.motor.config.phase_inductance * 1e6
+off = ax.encoder.config.offset
+print(f"Measured R={{r_val:.5f}} Ohm, L={{l_uh:.2f}} uH, offset={{off}}", flush=True)
+if not (0.015 <= r_val <= 0.080 and 40.0 <= l_uh <= 160.0):
+    raise RuntimeError(f"Measured R/L out of sane Dragonfly bounds (expected ~0.031 Ohm / ~89 uH) — refusing to save!")
 ax.motor.config.pre_calibrated = True
 ax.encoder.config.pre_calibrated = True
 if {bool(enable_startup)}:
@@ -805,6 +970,8 @@ if {bool(enable_startup)}:
     ax.config.startup_closed_loop_control = True
     ax.config.startup_sensorless_control = False
     print("Enabled startup_encoder_index_search + startup_closed_loop_control.", flush=True)
+else:
+    print("Keeping startup_* = False (safe idle boot) until you inspect R/L/offset.", flush=True)
 ax.requested_state = 1
 time.sleep(0.2)
 print("Saving configuration to NVM...", flush=True)
@@ -817,9 +984,9 @@ except Exception:
     pass
 print("RESULT:" + json.dumps({{
     "ok": True,
-    "R": ax.motor.config.phase_resistance,
-    "L_uH": ax.motor.config.phase_inductance * 1e6,
-    "offset": ax.encoder.config.offset,
+    "R": r_val,
+    "L_uH": l_uh,
+    "offset": off,
     "startup_enabled": {bool(enable_startup)},
 }}), flush=True)
 """
@@ -862,7 +1029,9 @@ print("RESULT:" + json.dumps({{
         self.stop_spin_monitor()
         with self.lock:
             if self.power_state == "LIFTED" and self.transport != "sim":
-                self.send_raw("P 2" if self.transport == "cdc" else "P2")
+                cmd = "P 2" if self.transport == "cdc" else "P2"
+                for _ in range(3):
+                    self.send_raw(cmd, quiet=True)
             self.close_cdc()
             self.close_udp()
 
@@ -902,7 +1071,7 @@ RIG = RigController()
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args: Any) -> None:
-        pass  # Keep console clean
+        pass
 
     def _send_json(self, obj: Any, status: int = 200) -> None:
         raw = json.dumps(obj).encode("utf-8")
@@ -920,8 +1089,7 @@ class Handler(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(n).decode("utf-8"))
 
     def do_GET(self) -> None:
-        parsed = urlparse(self.path)
-        path = parsed.path
+        path = urlparse(self.path).path
 
         if path == "/api/state":
             self._send_json(RIG.get_snapshot())
@@ -940,8 +1108,8 @@ class Handler(BaseHTTPRequestHandler):
             q: queue.Queue = queue.Queue(maxsize=4)
             with RIG.lock:
                 RIG.subscribers.append(q)
+                RIG._last_client_seen = time.monotonic()
             try:
-                # Send initial snapshot immediately
                 self.wfile.write(f"data: {json.dumps(RIG.get_snapshot())}\n\n".encode("utf-8"))
                 self.wfile.flush()
                 while True:
@@ -960,7 +1128,6 @@ class Handler(BaseHTTPRequestHandler):
                         RIG.subscribers.remove(q)
             return
 
-        # Static files from gui/
         rel = "index.html" if path in ("/", "") else path.lstrip("/")
         target = (GUI_DIR / rel).resolve()
         if not str(target).startswith(str(GUI_DIR.resolve())) or not target.is_file():
@@ -998,6 +1165,15 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_json(res)
                 return
 
+            if path == "/api/safety":
+                res = RIG.set_safety(
+                    armed=body.get("armed"),
+                    detached_bench_mode=body.get("detached_bench_mode"),
+                    max_slew=body.get("max_slew_u16_per_sec"),
+                )
+                self._send_json(res)
+                return
+
             if path == "/api/power":
                 res = RIG.power_command(body.get("action", "park"))
                 self._send_json(res)
@@ -1006,24 +1182,25 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/pose":
                 with RIG.lock:
                     RIG.axis_override = False
-                    for k in ("surge", "sway", "heave", "roll", "pitch", "yaw"):
+                    for k, (lo, hi) in POSE_LIMITS.items():
                         if k in body:
-                            RIG.pose[k] = float(body[k])
+                            RIG.pose[k] = max(lo, min(hi, float(body[k])))
                     if "streaming" in body:
+                        if body["streaming"]:
+                            RIG.require_motion_armed("Continuous Streaming")
                         RIG.streaming = bool(body["streaming"])
                     if "stream_hz" in body:
-                        RIG.stream_hz = max(5.0, min(100.0, float(body["stream_hz"])))
-                RIG.send_motion_frame(quiet=True)
+                        RIG.stream_hz = max(5.0, min(60.0, float(body["stream_hz"])))
                 RIG.broadcast_state()
                 self._send_json({"ok": True})
                 return
 
             if path == "/api/axes":
+                RIG.require_bench_mode_if_hw("Direct Individual Axis Override")
                 with RIG.lock:
                     RIG.axis_override = True
                     vals = body.get("axes_u16", [32767] * 6)
-                    RIG.axes_u16 = [max(0, min(65535, int(v))) for v in vals[:6]]
-                RIG.send_motion_frame(quiet=True)
+                    RIG.target_axes_u16 = [max(0, min(65535, int(v))) for v in vals[:6]]
                 RIG.broadcast_state()
                 self._send_json({"ok": True})
                 return
@@ -1046,30 +1223,36 @@ class Handler(BaseHTTPRequestHandler):
                     if "throttle" in body:
                         RIG.tactile["throttle"] = max(0.0, min(1.0, float(body["throttle"])))
                     if "bumps" in body and isinstance(body["bumps"], list):
-                        RIG.tactile["bumps"] = [float(x) for x in body["bumps"][:4]]
+                        RIG.tactile["bumps"] = [max(-10.0, min(10.0, float(x))) for x in body["bumps"][:4]]
                 RIG.push_tactile()
                 RIG.broadcast_state()
                 self._send_json({"ok": True})
                 return
 
             if path == "/api/test_move":
+                RIG.require_bench_mode_if_hw("Single-Motor x Move")
                 motor = int(body.get("motor", 0))
                 if motor not in (0, 1):
                     raise ValueError("motor must be 0 or 1")
-                pos = max(0.0, min(140000.0, float(body.get("pos", 0.0))))
-                speed = max(50.0, min(20000.0, float(body.get("speed", 500.0))))
+                pos = max(0.0, min(40000.0, float(body.get("pos", 0.0))))
+                speed = max(100.0, min(5000.0, float(body.get("speed", 1000.0))))
                 replies = RIG.send_raw(f"x {motor} {pos:.1f} {speed:.1f}", expect_reply=True)
                 RIG.broadcast_state()
                 self._send_json({"ok": True, "replies": replies})
                 return
 
             if path == "/api/wave":
+                mode = str(body.get("mode", "off"))
+                if mode != "off":
+                    RIG.require_motion_armed(f"Wave '{mode}'")
+                    if mode == "axis_sweep":
+                        RIG.require_bench_mode_if_hw("Axis 1-6 Sweep")
                 with RIG.lock:
-                    RIG.wave["mode"] = str(body.get("mode", "off"))
+                    RIG.wave["mode"] = mode
                     if "amplitude" in body:
                         RIG.wave["amplitude"] = max(0.05, min(1.0, float(body["amplitude"])))
                     if "freq_hz" in body:
-                        RIG.wave["freq_hz"] = max(0.05, min(1.5, float(body["freq_hz"])))
+                        RIG.wave["freq_hz"] = max(0.05, min(1.0, float(body["freq_hz"])))
                     RIG.wave["t0"] = time.monotonic()
                 RIG.broadcast_state()
                 self._send_json({"ok": True})
@@ -1079,6 +1262,10 @@ class Handler(BaseHTTPRequestHandler):
                 cmd = str(body.get("cmd", "c8")).strip()
                 if not cmd:
                     raise ValueError("Empty command")
+                if cmd not in READONLY_QUERY_ALLOWLIST:
+                    RIG.require_motion_armed(f"Raw command '{cmd}'")
+                    if cmd.startswith(("x ", "C 3")):
+                        RIG.require_bench_mode_if_hw(f"Raw bench command '{cmd}'")
                 replies = RIG.send_raw(cmd, expect_reply=True)
                 RIG.broadcast_state()
                 self._send_json({"ok": True, "replies": replies})
@@ -1115,13 +1302,15 @@ class Handler(BaseHTTPRequestHandler):
                 res = RIG.run_axis_calibration(
                     board=str(body.get("board", "56")),
                     axis=str(body.get("axis", "axis1")),
-                    enable_startup=bool(body.get("enable_startup", True)),
+                    enable_startup=bool(body.get("enable_startup", False)),
                     confirmed_safe=bool(body.get("confirmed_safe", False)),
                 )
                 self._send_json(res)
                 return
 
             self._send_json({"ok": False, "error": f"Unknown endpoint {path}"}, status=404)
+        except PermissionError as exc:
+            self._send_json({"ok": False, "error": str(exc)}, status=403)
         except Exception as exc:
             self._send_json({"ok": False, "error": str(exc)}, status=400)
 

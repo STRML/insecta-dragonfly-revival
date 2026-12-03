@@ -116,6 +116,14 @@ button, input, select {
 .pill.warn .dot { background: var(--amber); }
 .pill.danger { color: #ff8a88; border-color: rgba(229, 57, 53, 0.55); background: rgba(229, 57, 53, 0.14); }
 .pill.danger .dot { background: var(--red-hi); }
+.pill.armed {
+  color: #fff;
+  background: rgba(229, 57, 53, 0.28);
+  border-color: var(--red-hi);
+  box-shadow: 0 0 0 1px rgba(255, 77, 73, 0.35);
+}
+.pill.armed .dot { background: var(--red-hi); }
+.bench-locked { opacity: 0.45; }
 
 .power-controls {
   display: flex;

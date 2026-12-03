@@ -19,15 +19,16 @@
     <div class="status-pills">
       <div id="pillConn" class="pill" title="Browser connection to local Python backend"><span class="dot"></span><span id="pillConnText">UI...</span></div>
       <button id="pillTransport" class="pill pill-btn" title="Click to switch output transport (Sim / Ethernet UDP / USB CDC)"><span class="dot"></span><span id="pillTransportText">OUT: SIM (NO RIG)</span></button>
+      <button id="btnArm" class="pill pill-btn" title="Master Hardware Output Interlock — required before commanding motion on UDP/USB"><span class="dot"></span><span id="btnArmText">SAFE (SIM)</span></button>
       <div id="pillPower" class="pill warn" title="Rig motion state (P3 Lift / P2 Park / P1 Pause)"><span class="dot"></span><span id="pillPowerText">RIG: PARKED</span></div>
     </div>
 
     <div class="power-controls">
-      <button class="btn btn-lift" id="btnLift" title="Send P3 (Lift to center)">P3 Lift <span class="kbd">L</span></button>
+      <button class="btn btn-lift" id="btnLift" title="Send P3 (Lift to center — requires ARM + confirmation on real hardware)">P3 Lift</button>
       <button class="btn btn-park" id="btnPark" title="Send P2 (Smooth retract to park)">P2 Park <span class="kbd">P</span></button>
       <button class="btn" id="btnPause" title="Send P1 (Freeze motion)">P1 Freeze</button>
       <button class="btn" id="btnResume" title="Send P0 (Resume motion)">P0</button>
-      <button class="btn btn-estop" id="btnEstop" title="Immediate stop &amp; park (Space / Esc)">E-STOP <span class="kbd">Space</span></button>
+      <button class="btn btn-estop" id="btnEstop" title="Software E-Stop: disarm, stop waves, send 5x stop frames (Space / Esc) — NOT a hardware AC mains cutoff">E-STOP <span class="kbd">Space</span></button>
       <button class="btn btn-sm" id="btnHelp" title="Keyboard shortcuts">?</button>
     </div>
   </header>
@@ -92,16 +93,22 @@
         </div>
         <div class="slider-grid">
           <div class="control-row">
-            <div class="control-head"><label for="waveAmp">Wave Amplitude</label><span class="readout" id="valWaveAmp">35%</span></div>
-            <input type="range" id="waveAmp" min="5" max="100" value="35">
+            <div class="control-head"><label for="waveAmp">Wave Amplitude</label><span class="readout" id="valWaveAmp">30%</span></div>
+            <input type="range" id="waveAmp" min="5" max="100" value="30">
           </div>
           <div class="control-row">
-            <div class="control-head"><label for="waveFreq">Wave Frequency</label><span class="readout" id="valWaveFreq">0.35 Hz</span></div>
-            <input type="range" id="waveFreq" min="5" max="120" value="35">
+            <div class="control-head"><label for="waveFreq">Wave Frequency</label><span class="readout" id="valWaveFreq">0.30 Hz</span></div>
+            <input type="range" id="waveFreq" min="5" max="100" value="30">
           </div>
         </div>
 
         <div class="section-label">Direct Individual Axis Override (A 1..6, 0-65535)</div>
+        <div class="safety-box" id="benchBox" style="margin:6px 0 8px;">
+          <label>
+            <input type="checkbox" id="chkBenchMode">
+            <span><strong>Detached Bench Mode:</strong> Unlock single-axis sliders, Axis 1–6 Sweep, and <code>x</code> moves on real hardware. <strong>Never enable on an assembled hexapod</strong> — moving one leg alone can rack or bend U-joints.</span>
+          </label>
+        </div>
         <div class="slider-grid" id="axisSliders"></div>
       </div>
 
@@ -110,7 +117,7 @@
         <div class="row-inline" style="justify-content:space-between; margin-bottom:8px;">
           <div class="section-label" style="margin:0;">Live G-Frame Gains (Firmware 0x0802060c)</div>
           <div class="row-inline">
-            <button class="btn btn-sm" id="btnTuneSafe">50% Safe Starter</button>
+            <button class="btn btn-sm" id="btnTuneSafe">40% Safe Starter</button>
             <button class="btn btn-sm" id="btnTuneFull">100% Full</button>
           </div>
         </div>
@@ -144,14 +151,14 @@
           </div>
         </div>
 
-        <div class="section-label">Direct Single-Motor Bench Move (x &lt;motor&gt; &lt;pos&gt; &lt;speed&gt;)</div>
+        <div class="section-label">Direct Single-Motor Bench Move (Requires Detached Bench Mode on HW)</div>
         <div class="row-inline">
           <select id="xMotor">
             <option value="0">Motor 0 (axis0: 1/3/5)</option>
             <option value="1">Motor 1 (axis1: 2/4/6)</option>
           </select>
-          <input type="number" id="xPos" value="4096" min="0" max="140000" step="500" style="width:110px" title="Target counts (4096 = 15 mm)">
-          <input type="number" id="xSpeed" value="2000" min="100" max="20000" step="100" style="width:95px" title="Speed (counts/s)">
+          <input type="number" id="xPos" value="4096" min="0" max="40000" step="500" style="width:110px" title="Target counts (max 40000; 4096 = 15 mm)">
+          <input type="number" id="xSpeed" value="1000" min="100" max="5000" step="100" style="width:95px" title="Speed (counts/s, max 5000)">
           <button class="btn btn-sm btn-primary" id="btnSendX">Send x Move</button>
         </div>
       </div>
@@ -192,7 +199,7 @@
         </div>
         <div class="row-inline" style="margin-bottom:8px;">
           <label class="row-inline" style="font-size:12px;">
-            <input type="checkbox" id="chkCalStartup" checked> Enable startup index-search + closed-loop after pass
+            <input type="checkbox" id="chkCalStartup"> Enable startup index-search + closed-loop after pass (inspect R/L first!)
           </label>
           <button class="btn btn-lift btn-sm" id="btnRunCal">Run Full Calibration &amp; Save</button>
         </div>
@@ -227,6 +234,18 @@
         <div class="row-inline" style="margin-bottom:14px;">
           <button class="btn btn-primary btn-sm" id="btnApplyTransport">Apply Transport</button>
           <button class="btn btn-sm" id="btnRefreshHw">Rescan USB / Interfaces</button>
+        </div>
+
+        <div class="section-label">Hardware Safety Interlock &amp; Slew-Rate Limiter</div>
+        <div class="control-row" style="margin-bottom:10px;">
+          <div class="control-head">
+            <label for="slewLimit">Max Outgoing Slew Rate (prevents step jumps)</label>
+            <span class="readout" id="valSlewLimit">10,000 u16/s (~78 mm/s)</span>
+          </div>
+          <input type="range" id="slewLimit" min="2000" max="25000" step="500" value="10000">
+        </div>
+        <div class="safety-box" style="margin:0 0 12px;">
+          <strong>Hardware E-Stop Reminder:</strong> Software E-Stop (<span class="kbd">Space</span>/<span class="kbd">Esc</span>) disarms output and sends 5&times; stop frames, but cannot recover a hung ODrive or OS freeze. Always keep a physical AC mains cutoff within reach (see <code>kb/hardware/e-stop-design.md</code>).
         </div>
 
         <div class="section-label">FlyPT Mover (Win11 VM) UDP Safety Proxy</div>
@@ -283,7 +302,7 @@
     </section>
   </main>
 
-  <div class="hint-foot">Press <span class="kbd">?</span> for keyboard shortcuts &middot; <span class="kbd">Space</span> / <span class="kbd">Esc</span> triggers instant E-Stop</div>
+  <div class="hint-foot">Press <span class="kbd">?</span> for shortcuts &middot; <span class="kbd">Space</span> / <span class="kbd">Esc</span> triggers Soft E-Stop (Disarm + 5&times; Stop) &middot; Always keep physical AC E-Stop within reach</div>
 
   <!-- Shortcut Cheat Sheet Modal -->
   <div class="modal-backdrop" id="helpModal">
