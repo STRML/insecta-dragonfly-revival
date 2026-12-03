@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Configure and verify a Track A (Insecta 0.4.8-dev) ODrive board over USB (legacy odrive 0.4.12)."""
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+import odrive
+
+
+EXPECTED_SERIALS = {
+    "12": 0x0000205135853056,
+    "34": 0x0000207C35853056,
+    "56": 0x0000207835843056,
+}
+
+
+def set_nested(obj, data: dict, prefix: str = "") -> tuple[int, list[str]]:
+    written = 0
+    skipped: list[str] = []
+    for k, v in data.items():
+        path = f"{prefix}.{k}" if prefix else k
+        if not hasattr(obj, k):
+            skipped.append(f"{path} (missing attr)")
+            continue
+        if isinstance(v, dict):
+            w, s = set_nested(getattr(obj, k), v, path)
+            written += w
+            skipped.extend(s)
+        else:
+            try:
+                setattr(obj, k, v)
+                written += 1
+            except Exception as exc:
+                skipped.append(f"{path}={v!r} ({exc})")
+    return written, skipped
+
+
+def print_summary(odrv) -> None:
+    sn = odrv.serial_number
+    print(f"Board serial  : {sn} (0x{sn:016x})")
+    print(f"  hw / fw     : v{odrv.hw_version_major}.{odrv.hw_version_minor}-{odrv.hw_version_variant}V / {odrv.fw_version_major}.{odrv.fw_version_minor}.{odrv.fw_version_revision} (unrel={odrv.fw_version_unreleased})")
+    print(f"  vbus        : {odrv.vbus_voltage:.3f} V | brake_res={odrv.config.brake_resistance:.2f} | ov_trip={odrv.config.dc_bus_overvoltage_trip_level:.2f} V")
+    print(f"  user_cfg    : {odrv.user_config_loaded}")
+    for ax_name in ("axis0", "axis1"):
+        ax = getattr(odrv, ax_name)
+        print(f"  [{ax_name}] state={ax.current_state} err={hex(ax.error)} m_err={hex(ax.motor.error)} e_err={hex(ax.encoder.error)}")
+        print(f"    startup   : idx={ax.config.startup_encoder_index_search} cl={ax.config.startup_closed_loop_control} mcal={ax.config.startup_motor_calibration} ecal={ax.config.startup_encoder_offset_calibration}")
+        print(f"    motor     : cal={ax.motor.is_calibrated} pre_cal={ax.motor.config.pre_calibrated} pp={ax.motor.config.pole_pairs} R={ax.motor.config.phase_resistance:.5f} L={ax.motor.config.phase_inductance*1e6:.2f}uH Ilim={ax.motor.config.current_lim}")
+        print(f"    encoder   : ready={ax.encoder.is_ready} pre_cal={ax.encoder.config.pre_calibrated} cpr={ax.encoder.config.cpr} off={ax.encoder.config.offset} pos={ax.encoder.pos_estimate:.1f}")
+        print(f"    ctrl      : drive_id={ax.controller.config.drive_id} trav_upper={ax.controller.config.trav_upper_lim} vel_lim={ax.controller.config.vel_limit:.1f} Ipeak={ax.controller.config.current_peak}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--board", choices=["12", "34", "56"], required=True)
+    ap.add_argument("--config", type=Path, help="JSON config file to restore")
+    ap.add_argument("--safe-idle-boot", action="store_true", help="Force all startup_* flags False (zero motion on reboot)")
+    ap.add_argument("--enable-startup", action="store_true", help="Enable startup_encoder_index_search + startup_closed_loop_control and save")
+    ap.add_argument("--test-index", choices=["axis0", "axis1", "both"], help="Run index search + closed-loop check on specified axis")
+    ap.add_argument("--save", action="store_true", help="Call save_configuration() and wait for reboot")
+    ap.add_argument("--timeout", type=float, default=30.0)
+    args = ap.parse_args()
+
+    print(f"Connecting to ODrive 0.4.8 over USB (timeout {args.timeout}s)...")
+    odrv = odrive.find_any(timeout=args.timeout)
+    expected = EXPECTED_SERIALS[args.board]
+    if odrv.serial_number != expected:
+        print(f"ERROR: Connected serial 0x{odrv.serial_number:016x} != expected Board {args.board} (0x{expected:016x})!")
+        return 2
+
+    print("--- BEFORE ---")
+    print_summary(odrv)
+
+    if args.config:
+        cfg = json.loads(args.config.read_text())
+        if args.safe_idle_boot:
+            for ax_name in ("axis0", "axis1"):
+                for k in list(cfg[ax_name]["config"].keys()):
+                    if k.startswith("startup_"):
+                        cfg[ax_name]["config"][k] = False
+        # Ensure both axes are IDLE before writing config
+        odrv.axis0.requested_state = 1
+        odrv.axis1.requested_state = 1
+        time.sleep(0.1)
+        written, skipped = set_nested(odrv, cfg)
+        print(f"Wrote {written} config fields ({len(skipped)} skipped).")
+        for s in skipped:
+            print("  [skip]", s)
+
+    if args.enable_startup:
+        for ax_name in ("axis0", "axis1"):
+            ax = getattr(odrv, ax_name)
+            ax.config.startup_motor_calibration = False
+            ax.config.startup_encoder_offset_calibration = False
+            ax.config.startup_encoder_index_search = True
+            ax.config.startup_closed_loop_control = True
+            ax.config.startup_sensorless_control = False
+        print("Enabled startup_encoder_index_search + startup_closed_loop_control on both axes.")
+
+    if args.test_index:
+        axes = ["axis0", "axis1"] if args.test_index == "both" else [args.test_index]
+        for ax_name in axes:
+            ax = getattr(odrv, ax_name)
+            ax.error = 0
+            ax.motor.error = 0
+            ax.encoder.error = 0
+            print(f"Testing {ax_name}: requesting ENCODER_INDEX_SEARCH (state 6)...")
+            ax.requested_state = 6
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline:
+                time.sleep(0.25)
+                if ax.current_state == 1:
+                    break
+            print(f"  after index search: state={ax.current_state} err={hex(ax.error)} m_err={hex(ax.motor.error)} e_err={hex(ax.encoder.error)} ready={ax.encoder.is_ready} pos={ax.encoder.pos_estimate:.1f}")
+            if ax.error == 0 and ax.encoder.is_ready:
+                print(f"  {ax_name} index FOUND! Briefly verifying CLOSED_LOOP_CONTROL (state 8)...")
+                ax.requested_state = 8
+                time.sleep(0.6)
+                print(f"  in closed loop: state={ax.current_state} err={hex(ax.error)} m_err={hex(ax.motor.error)} pos={ax.encoder.pos_estimate:.1f}")
+                ax.requested_state = 1
+                time.sleep(0.2)
+
+    if args.save:
+        # Always save in IDLE with errors cleared
+        odrv.axis0.requested_state = 1
+        odrv.axis1.requested_state = 1
+        odrv.axis0.error = 0
+        odrv.axis1.error = 0
+        odrv.axis0.motor.error = 0
+        odrv.axis1.motor.error = 0
+        odrv.axis0.encoder.error = 0
+        odrv.axis1.encoder.error = 0
+        time.sleep(0.1)
+        print("--- IN RAM (BEFORE SAVE) ---")
+        print_summary(odrv)
+        print("Calling save_configuration()...")
+        try:
+            odrv.save_configuration()
+            print("  save_configuration() returned cleanly.")
+        except Exception as exc:
+            print(f"  save_configuration() raised {type(exc).__name__}: {exc!r}")
+        time.sleep(2.5)
+        print("Calling reboot()...")
+        try:
+            odrv.reboot()
+        except Exception as exc:
+            print(f"  reboot() disconnect (expected): {type(exc).__name__}: {exc!r}")
+        time.sleep(3.5)
+        print("Reconnecting after reboot to verify persisted NVM...")
+        odrv = odrive.find_any(timeout=args.timeout)
+        print("--- AFTER REBOOT ---")
+        print_summary(odrv)
+    else:
+        print("--- AFTER ---")
+        print_summary(odrv)
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
