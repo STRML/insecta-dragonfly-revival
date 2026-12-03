@@ -15,6 +15,7 @@
   let dragging = false;
   let lastMouse = { x: 0, y: 0 };
   let sessionExpired = false;
+  let draggingInputEl = null;
 
   // Track last-seen server values for Tab 4 inputs so 80ms SSE ticks NEVER clobber user edits
   const lastSrv = {
@@ -95,7 +96,7 @@
     }
   }
 
-  // Coalesced POST sender for sliders (max 1 in-flight + latest pending value -> zero out-of-order jumps)
+  // Coalesced POST sender for sliders (max 1 in-flight + latest pending value + .cancel() for E-Stop/Zero)
   function makeCoalescedPoster(path) {
     let inFlight = false;
     let pending = null;
@@ -108,13 +109,19 @@
       inFlight = false;
       if (pending !== null) flush();
     }
-    return (payload) => {
+    const fn = (payload) => {
       pending = payload;
       flush();
     };
+    fn.cancel = () => { pending = null; };
+    return fn;
   }
   const postPoseCoalesced = makeCoalescedPoster("/api/pose");
   const postAxesCoalesced = makeCoalescedPoster("/api/axes");
+
+  function isInputBusy(el) {
+    return Boolean(el && (el === draggingInputEl || el === document.activeElement));
+  }
 
   function markSessionExpired() {
     sessionExpired = true;
@@ -124,6 +131,8 @@
   }
 
   function fireEstop() {
+    postPoseCoalesced.cancel();
+    postAxesCoalesced.cancel();
     closeConfirmModal(false);
     $("helpModal").classList.remove("open");
     document.activeElement?.blur?.();
@@ -194,8 +203,14 @@
       );
       if (!ok) return;
     }
-    if (snap.tuning) await api("/api/tuning", snap.tuning);
-    if (snap.tactile) await api("/api/tactile", snap.tactile);
+    if (snap.tuning) {
+      const r1 = await api("/api/tuning", snap.tuning);
+      if (r1.ok === false) return;
+    }
+    if (snap.tactile) {
+      const r2 = await api("/api/tactile", snap.tactile);
+      if (r2.ok === false) return;
+    }
     if (snap.pose) await api("/api/pose", snap.pose);
   }
 
@@ -464,9 +479,11 @@
       const ok = await confirmModal("Zero 6-DOF Pose?", "Return the ARMED & LIFTED rig to center (0, 0, 0)?", "Zero Pose");
       if (!ok) return;
     }
+    postPoseCoalesced.cancel();
+    postAxesCoalesced.cancel();
     pushUndo();
-    api("/api/wave", { mode: "off" });
-    api("/api/pose", { surge: 0, sway: 0, heave: 0, roll: 0, pitch: 0, yaw: 0 });
+    await api("/api/wave", { mode: "off" });
+    await api("/api/pose", { surge: 0, sway: 0, heave: 0, roll: 0, pitch: 0, yaw: 0 });
   }
 
   function switchTab(name) {
@@ -813,33 +830,33 @@
       lastSrv.px_forward = Boolean(s.proxy.forward);
     }
 
-    if (document.activeElement !== $("waveAmp")) {
+    if (!isInputBusy($("waveAmp"))) {
       const wa = Math.round(s.wave.amplitude * 100);
       $("waveAmp").value = wa;
       $("valWaveAmp").textContent = `${wa}%`;
     }
-    if (document.activeElement !== $("waveFreq")) {
+    if (!isInputBusy($("waveFreq"))) {
       const wf = Math.round(s.wave.freq_hz * 100);
       $("waveFreq").value = wf;
       $("valWaveFreq").textContent = `${(wf / 100).toFixed(2)} Hz`;
     }
-    if (document.activeElement !== $("tacRpm")) {
+    if (!isInputBusy($("tacRpm"))) {
       $("tacRpm").value = s.tactile.rpm;
       $("valTacRpm").textContent = `${s.tactile.rpm} RPM`;
     }
-    if (document.activeElement !== $("tacThrottle")) {
+    if (!isInputBusy($("tacThrottle"))) {
       const tt = Math.round(s.tactile.throttle * 100);
       $("tacThrottle").value = tt;
       $("valTacThrottle").textContent = `${tt}%`;
     }
     for (let i = 0; i < 4; i++) {
       const bel = $(`bump${i}`);
-      if (bel && document.activeElement !== bel) {
+      if (bel && !isInputBusy(bel)) {
         bel.value = Math.round(s.tactile.bumps[i] * 10);
         $(`valBump${i}`).textContent = Number(s.tactile.bumps[i]).toFixed(1);
       }
     }
-    if (s.max_slew_u16_per_sec && document.activeElement !== $("slewLimit")) {
+    if (s.max_slew_u16_per_sec && !isInputBusy($("slewLimit"))) {
       const sv = Math.round(s.max_slew_u16_per_sec);
       $("slewLimit").value = sv;
       const mms = Math.round((sv / 65535) * 512.7);
@@ -859,7 +876,7 @@
       $(`axBar_${i}`).style.width = `${pct.toFixed(1)}%`;
       $(`axMm_${i}`).textContent = `${(s.ik.lengths_mm[i] ?? 1025).toFixed(1)} mm`;
       const rawEl = $(`rawAx_${i}`);
-      if (document.activeElement !== rawEl) {
+      if (!isInputBusy(rawEl)) {
         rawEl.value = u16;
         $(`valRawAx_${i}`).textContent = u16;
       }
@@ -867,7 +884,7 @@
 
     for (const d of POSE_DEFS) {
       const el = $(`pose_${d.key}`);
-      if (document.activeElement !== el) {
+      if (!isInputBusy(el)) {
         el.value = s.pose[d.key];
         $(`valPose_${d.key}`).textContent = `${Number(s.pose[d.key]).toFixed(1)} ${d.unit}`;
       }
@@ -879,7 +896,7 @@
 
     for (const d of TUNE_DEFS) {
       const el = $(`tune_${d.key}`);
-      if (document.activeElement !== el) {
+      if (!isInputBusy(el)) {
         el.value = s.tuning[d.key];
         $(`valTune_${d.key}`).textContent = d.fmt(s.tuning[d.key]);
       }
@@ -951,6 +968,17 @@
   }
 
   function wireEvents() {
+    // Track range slider drags so Safari/Firefox never snap back mid-drag on 80ms SSE ticks
+    document.addEventListener("pointerdown", (e) => {
+      if (e.target?.tagName === "INPUT" && e.target.type === "range") draggingInputEl = e.target;
+    }, true);
+    const clearDrag = () => { draggingInputEl = null; };
+    window.addEventListener("pointerup", clearDrag, true);
+    window.addEventListener("pointercancel", clearDrag, true);
+    document.addEventListener("change", (e) => {
+      if (e.target === draggingInputEl) draggingInputEl = null;
+    }, true);
+
     $("btnDismissAlarm").addEventListener("click", () => $("estopFailBanner").classList.remove("active"));
     $("btnConfirmCancel").addEventListener("click", () => closeConfirmModal(false));
     $("btnConfirmOk").addEventListener("click", () => closeConfirmModal(true));
@@ -1081,12 +1109,17 @@
     });
     $("waveAmp").addEventListener("input", () => {
       $("valWaveAmp").textContent = `${$("waveAmp").value}%`;
-      if (serverState?.wave?.mode !== "off") api("/api/wave", { mode: serverState.wave.mode, amplitude: parseInt($("waveAmp").value, 10) / 100 });
+    });
+    $("waveAmp").addEventListener("change", () => {
+      api("/api/wave", { mode: serverState?.wave?.mode || "off", amplitude: parseInt($("waveAmp").value, 10) / 100 });
     });
     $("waveFreq").addEventListener("input", () => {
       const f = (parseInt($("waveFreq").value, 10) / 100).toFixed(2);
       $("valWaveFreq").textContent = `${f} Hz`;
-      if (serverState?.wave?.mode !== "off") api("/api/wave", { mode: serverState.wave.mode, freq_hz: parseFloat(f) });
+    });
+    $("waveFreq").addEventListener("change", () => {
+      const f = parseInt($("waveFreq").value, 10) / 100;
+      api("/api/wave", { mode: serverState?.wave?.mode || "off", freq_hz: f });
     });
 
     $("btnTuneSafe").addEventListener("click", () => {

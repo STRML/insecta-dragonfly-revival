@@ -295,6 +295,9 @@ def parse_insecta_reply(line: str) -> dict[str, Any] | None:
                 warnings.append(f"pitch_mm={vals[5]} (expected 15)")
             if did not in (120, 121, 122):
                 warnings.append(f"drive_id={did} (expected 120/121/122)")
+            ratio = float(vals[7])
+            if not math.isfinite(ratio):
+                return None
             return {
                 "type": "config_dump",
                 "pole_pairs": int(vals[0]),
@@ -304,7 +307,7 @@ def parse_insecta_reply(line: str) -> dict[str, Any] | None:
                 "ov_trip_v": int(vals[4]),
                 "pitch_mm": int(vals[5]),
                 "current_peak_a": int(vals[6]),
-                "ratio": float(vals[7]),
+                "ratio": ratio,
                 "dead_current_a": int(vals[8]),
                 "dead_lift_counts": int(vals[9]),
                 "startup_idx": int(vals[10]),
@@ -552,6 +555,9 @@ class RigController:
         # 1. Validate ALL parameters BEFORE parking or touching existing handles!
         new_udp_ip = _validate_ipv4(udp_ip if udp_ip is not None else self.udp_target_ip, "udp_target_ip")
         new_udp_port = _finite_int(udp_port if udp_port is not None else self.udp_port, 1, 65535, "udp_port")
+        with self.lock:
+            if mode == "udp" and self.proxy_running and new_udp_port == self.proxy_listen_port:
+                raise ValueError(f"UDP port {new_udp_port} conflicts with active FlyPT proxy listen port — stop proxy or pick another port")
         new_udp_bind = _validate_ipv4(
             (udp_bind_ip if udp_bind_ip is not None else self.udp_bind_ip) or "0.0.0.0",
             "udp_bind_ip",
@@ -772,18 +778,21 @@ class RigController:
             return True, replies
 
         if tr == "udp":
+            err_msg: str | None = None
             with self._io_lock:
                 if require_epoch is not None and self._tx_epoch != require_epoch:
                     return False, replies
                 sock = self.udp_sock
                 if sock is None:
-                    self.log_wire("ERR", "UDP socket is not open")
-                    return False, replies
-                try:
-                    sock.sendto(payload, udp_dest)
-                except OSError as exc:
-                    self.log_wire("ERR", f"UDP send failed: {exc}")
-                    return False, replies
+                    err_msg = "UDP socket is not open"
+                else:
+                    try:
+                        sock.sendto(payload, udp_dest)
+                    except OSError as exc:
+                        err_msg = f"UDP send failed: {exc}"
+            if err_msg is not None:
+                self.log_wire("ERR", err_msg)
+                return False, replies
             if expect_reply:
                 deadline = time.monotonic() + 0.30
                 while time.monotonic() < deadline:
@@ -806,18 +815,21 @@ class RigController:
             return True, replies
 
         if tr == "cdc":
+            err_msg = None
             with self._io_lock:
                 if require_epoch is not None and self._tx_epoch != require_epoch:
                     return False, replies
                 fd = self.cdc_fd
                 if fd is None:
-                    self.log_wire("ERR", "USB CDC port is not open")
-                    return False, replies
-                try:
-                    self._write_all_cdc(fd, payload, flush_first=flush_cdc)
-                except OSError as exc:
-                    self.log_wire("ERR", f"CDC write failed: {exc}")
-                    return False, replies
+                    err_msg = "USB CDC port is not open"
+                else:
+                    try:
+                        self._write_all_cdc(fd, payload, flush_first=flush_cdc)
+                    except OSError as exc:
+                        err_msg = f"CDC write failed: {exc}"
+            if err_msg is not None:
+                self.log_wire("ERR", err_msg)
+                return False, replies
             if expect_reply:
                 time.sleep(0.15)
                 buf = b""
@@ -848,9 +860,10 @@ class RigController:
 
         return False, replies
 
-    # -- Subprocess Kill Helpers (Serial-Pinned Fibre Abort, Zero Launch Race) --
+    # -- Subprocess Kill Helpers (Serial-Pinned Synchronous Fibre Abort, Zero Launch Race) --
 
-    def _kill_fibre_procs(self) -> bool:
+    def _kill_fibre_procs(self) -> tuple[bool, bool]:
+        """Returns (killed_cal, idle_abort_ok). Synchronously commands ODrive IDLE when aborting calibration."""
         killed_cal = False
         cal_board: str | None = None
         cal_axis: str | None = None
@@ -883,24 +896,27 @@ class RigController:
                 self.cal_status["log"].append("ABORTED BY E-STOP — commanding target ODrive axis to IDLE!")
                 self.cal_status["result"] = {"ok": False, "aborted": True}
 
-        if killed_cal and cal_board in EXPECTED_BOARD_SERIALS and cal_axis in ("axis0", "axis1") and LEGACY_PY.exists():
+        if not killed_cal:
+            return False, True
+
+        idle_ok = False
+        if cal_board in EXPECTED_BOARD_SERIALS and cal_axis in ("axis0", "axis1") and LEGACY_PY.exists():
             exp_sn = EXPECTED_BOARD_SERIALS[cal_board]
             env = dict(os.environ)
             env["DYLD_LIBRARY_PATH"] = "/opt/homebrew/lib"
             idle_script = (
-                "import odrive\n"
+                "import sys, odrive\n"
                 f"o = odrive.find_any(serial_number='{exp_sn:012X}', timeout=5)\n"
-                f"if o.serial_number == {exp_sn}:\n"
-                f"    getattr(o, {cal_axis!r}).requested_state = 1\n"
+                f"assert o.serial_number == {exp_sn}\n"
+                f"getattr(o, {cal_axis!r}).requested_state = 1\n"
             )
-            def _reap_idle() -> None:
-                try:
-                    subprocess.run([str(LEGACY_PY), "-c", idle_script], env=env,
-                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
-                except Exception:
-                    pass
-            threading.Thread(target=_reap_idle, daemon=True).start()
-        return killed_cal
+            try:
+                res = subprocess.run([str(LEGACY_PY), "-c", idle_script], env=env,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=7)
+                idle_ok = (res.returncode == 0)
+            except Exception:
+                idle_ok = False
+        return True, idle_ok
 
     # -- High-level Insecta Power Commands --
 
@@ -917,7 +933,7 @@ class RigController:
                 self.lift_ready_at = 0.0
                 self._reset_pose_to_center()
                 tr = self.transport
-            self._kill_fibre_procs()
+            killed_cal, cal_idle_ok = self._kill_fibre_procs()
 
             cmd = "P 1" if tr == "cdc" else "P2"
             tx_successes = 0
@@ -927,6 +943,10 @@ class RigController:
                     tx_successes += 1
                 if tr != "sim":
                     time.sleep(0.03)
+            if killed_cal and not cal_idle_ok:
+                self.log_wire("ERR", "E-STOP FIBRE IDLE ABORT FAILED — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
+                self.broadcast_state()
+                raise RuntimeError("CALIBRATION IDLE ABORT FAILED — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
             if tr != "sim" and tx_successes == 0:
                 self.log_wire("ERR", "E-STOP TX FAILED (0/5 sent) — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
                 self.broadcast_state()
@@ -980,25 +1000,39 @@ class RigController:
             with self.lock:
                 self.require_motion_armed("P3 Lift")
                 self._tx_epoch += 1
+                epoch = self._tx_epoch
                 self.wave["mode"] = "off"
                 self.streaming = False
                 self.proxy_forward = False
                 self._reset_pose_to_center()
                 tr = self.transport
+                t = dict(self.tuning)
                 if tr == "sim":
                     self.power_state = "LIFTED"
                     self.lift_ready_at = 0.0
                 else:
                     self.power_state = "LIFTING"
                     self.lift_ready_at = time.monotonic() + 6.0
+            # On USB CDC, push Tab 2 safe tuning before lifting so board never lifts with stale boot defaults!
+            if tr == "cdc":
+                g_cmd = f"G 0 {t['vel_limit']} {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
+                g_ok, _ = self.send_raw(g_cmd, require_epoch=epoch)
+                if not g_ok:
+                    with self.lock:
+                        if self._tx_epoch == epoch:
+                            self.power_state = "PARKED"
+                            self.lift_ready_at = 0.0
+                    self.broadcast_state()
+                    raise RuntimeError("P3 Lift aborted: CDC tuning TX failed or superseded")
             cmd = "P 3" if tr == "cdc" else "P3"
-            ok, _ = self.send_raw(cmd)
+            ok, _ = self.send_raw(cmd, require_epoch=epoch)
             if not ok:
                 with self.lock:
-                    self.power_state = "PARKED"
-                    self.lift_ready_at = 0.0
+                    if self._tx_epoch == epoch:
+                        self.power_state = "PARKED"
+                        self.lift_ready_at = 0.0
                 self.broadcast_state()
-                raise RuntimeError("P3 Lift TX failed")
+                raise RuntimeError("P3 Lift TX failed or superseded by stop")
             self.broadcast_state()
             return {"ok": True, "power_state": self.power_state, "armed": self.armed}
 
@@ -1009,11 +1043,18 @@ class RigController:
                     raise ValueError("Can only resume from PAUSED state; use P3 Lift from PARKED or ESTOPPED")
                 if time.monotonic() < self.lift_ready_at:
                     raise ValueError("P3 homing settling lockout still active")
+                epoch = self._tx_epoch
                 self._hold_current_output_position()
                 self.power_state = "LIFTED"
                 tr = self.transport
             if tr == "cdc":
-                self.send_raw("P 0")
+                ok, _ = self.send_raw("P 0", require_epoch=epoch)
+                if not ok:
+                    with self.lock:
+                        if self._tx_epoch == epoch:
+                            self.power_state = "PAUSED"
+                    self.broadcast_state()
+                    raise RuntimeError("P0 Resume TX failed or superseded by stop")
             else:
                 self.log_wire("SYS", "RESUMED motion output at held setpoint")
             self.broadcast_state()
@@ -1191,6 +1232,8 @@ class RigController:
         port = _finite_int(listen_port, 1024, 65535, "listen_port")
         sc_clean = _finite_float(scale, 0.1, 1.0, "scale")
         with self.lock:
+            if port == self.udp_port:
+                raise ValueError(f"FlyPT proxy listen port ({port}) must differ from rig UDP target port ({self.udp_port}) to prevent broadcast feedback loops")
             if forward:
                 self.require_motion_armed("FlyPT Live Proxy Forward")
                 if self.transport == "cdc":
@@ -1207,6 +1250,9 @@ class RigController:
                 self.proxy_scale = sc_clean
                 self.proxy_packets = 0
                 self.proxy_preview_axes_u16 = None
+                if forward:
+                    self.wave["mode"] = "off"
+                    self.streaming = False
                 self._proxy_stop.clear()
 
             def _run() -> None:
@@ -1274,15 +1320,17 @@ class RigController:
                                         t = self.tuning
                                         rpm_in = _finite_int(parts[7], 0, 16383, "rpm") if len(parts) > 7 else 0
                                         acc_in = _finite_int(parts[8], 0, 100, "acc") if len(parts) > 8 else 0
-                                        g_keys = ("vel_limit", "accel", "gain", "response", "rpm_gain", "travel")
+                                        g_keys = ("vel_limit", "accel", "gain", "response", "rpm_gain")
                                         capped_g = []
                                         for idx, gk in enumerate(g_keys):
                                             lo = 0 if gk == "rpm_gain" else 10
                                             in_g = _finite_int(parts[9 + idx], lo, 100, gk) if len(parts) > (9 + idx) else t[gk]
                                             capped_g.append(max(lo, min(in_g, int(t[gk]))))
+                                        # Pin travel strictly to GUI tuning.travel (never allow FlyPT dynamic travel step-drops/launches!)
+                                        pinned_travel = max(10, min(100, int(t["travel"])))
                                         fwd_frame = (
                                             f"A {out_axes[0]} {out_axes[1]} {out_axes[2]} {out_axes[3]} {out_axes[4]} {out_axes[5]} "
-                                            f"{rpm_in} {acc_in} {capped_g[0]} {capped_g[1]} {capped_g[2]} {capped_g[3]} {capped_g[4]} {capped_g[5]}"
+                                            f"{rpm_in} {acc_in} {capped_g[0]} {capped_g[1]} {capped_g[2]} {capped_g[3]} {capped_g[4]} {pinned_travel}"
                                         )
                                 except (ValueError, OverflowError):
                                     pass
@@ -1366,7 +1414,7 @@ class RigController:
             "         'shadow_count':cnt,'delta_counts':cnt-start_cnt,'revs':round((cnt-start_cnt)/cpr,3),\n"
             "         'pos_estimate':round(ax.encoder.pos_estimate,1),'vel_estimate':round(ax.encoder.vel_estimate,1),\n"
             "         'index_found':bool(ax.encoder.index_found),'is_ready':bool(ax.encoder.is_ready),'cpr':int(cpr)}\n"
-            "    print(json.dumps(d), flush=True)\n"
+            "    print(json.dumps(d, allow_nan=False), flush=True)\n"
             "    time.sleep(0.1)\n"
         )
         env = dict(os.environ)
@@ -1390,20 +1438,25 @@ class RigController:
                     if not line:
                         continue
                     try:
-                        d = json.loads(line)
+                        d = json.loads(line, parse_constant=_reject_nonfinite)
                         with self.lock:
                             self.spin_data = d
-                    except json.JSONDecodeError:
+                    except (json.JSONDecodeError, ValueError):
                         last_err = line[-240:]
             finally:
                 try:
                     proc.wait(timeout=1.0)
                 except Exception:
                     pass
-                with self.lock:
-                    if last_err and self.spin_running:
-                        self.spin_data = {"status": "error", "error": last_err}
-                    self.spin_running = False
+                with self._proc_lock:
+                    is_current = (self._spin_proc is proc)
+                    if is_current:
+                        self._spin_proc = None
+                if is_current:
+                    with self.lock:
+                        if last_err and self.spin_running:
+                            self.spin_data = {"status": "error", "error": last_err}
+                        self.spin_running = False
 
         self._spin_thread = threading.Thread(target=_reader, daemon=True)
         self._spin_thread.start()
@@ -1433,6 +1486,7 @@ class RigController:
         if not LEGACY_PY.exists():
             raise RuntimeError(f"Legacy ODrive 0.4.12 venv not found at {LEGACY_PY}")
 
+        # Atomically reserve calibration slot under self.lock (prevents concurrent 36A launches & E-STOP race!)
         with self.lock:
             if not self.detached_bench_mode:
                 raise PermissionError(
@@ -1442,17 +1496,29 @@ class RigController:
                 raise PermissionError("Blocked Calibration: Park the rig first before calibrating over USB Fibre.")
             if self.cal_status["running"]:
                 raise RuntimeError("Calibration already in progress")
+            self.cal_status = {"running": True, "log": ["Preparing bench calibration..."], "result": None}
+            self._last_heartbeat = time.monotonic()
+            with self._proc_lock:
+                start_gen = self._cal_gen
 
-        self.stop_spin_monitor()
-        # Close CDC handle without clearing detached_bench_mode if CDC was open
-        if self.transport == "cdc":
-            self.configure_transport("sim")
+        try:
+            self.stop_spin_monitor()
+            # Release CDC handle cleanly WITHOUT clearing or re-enabling detached_bench_mode across an E-STOP!
             with self.lock:
-                self.detached_bench_mode = True
+                if self.transport == "cdc":
+                    with self._io_lock:
+                        if self.cdc_fd is not None:
+                            try:
+                                os.close(self.cdc_fd)
+                            except OSError:
+                                pass
+                            self.cdc_fd = None
+                    self.transport = "sim"
+                    self.armed = False
 
-        exp_sn = EXPECTED_BOARD_SERIALS[board]
-        sibling_axis = "axis0" if axis == "axis1" else "axis1"
-        script = f"""
+            exp_sn = EXPECTED_BOARD_SERIALS[board]
+            sibling_axis = "axis0" if axis == "axis1" else "axis1"
+            script = f"""
 import json, time, odrive
 print("Connecting to Board {board} ({exp_sn:#014x}) over USB Fibre v0.1...", flush=True)
 odrv = odrive.find_any(serial_number="{exp_sn:012X}", timeout=30)
@@ -1460,6 +1526,8 @@ assert odrv.serial_number == {exp_sn}, f"Wrong board connected: {{hex(odrv.seria
 ax = getattr(odrv, {axis!r})
 sib = getattr(odrv, {sibling_axis!r})
 print(f"Connected {{hex(odrv.serial_number)}} vbus={{odrv.vbus_voltage:.2f}}V (sibling state={{sib.current_state}})", flush=True)
+if sib.current_state != 1:
+    raise RuntimeError(f"Sibling {sibling_axis} is not IDLE (state={{sib.current_state}}) — refusing to start calibration while loaded!")
 try:
     ax.requested_state = 1
     ax.error = ax.motor.error = ax.encoder.error = 0
@@ -1522,7 +1590,7 @@ try:
         "L_uH": l_uh,
         "offset": off,
         "startup_enabled": {bool(enable_startup)},
-    }}), flush=True)
+    }}, allow_nan=False), flush=True)
 except Exception:
     try:
         ax.requested_state = 1
@@ -1531,25 +1599,30 @@ except Exception:
     raise
 """
 
-        # Spawn synchronously under _proc_lock so E-STOP can NEVER miss a calibrating process!
-        env = dict(os.environ)
-        env["DYLD_LIBRARY_PATH"] = "/opt/homebrew/lib"
-        with self._proc_lock:
-            self._cal_gen += 1
-            my_gen = self._cal_gen
-            proc = subprocess.Popen(
-                [str(LEGACY_PY), "-c", script],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                env=env,
-            )
-            self._cal_proc = proc
-            self._cal_board = board
-            self._cal_axis = axis
-        with self.lock:
-            self._last_heartbeat = time.monotonic()
-            self.cal_status = {"running": True, "log": ["Starting bench calibration..."], "result": None}
+            env = dict(os.environ)
+            env["DYLD_LIBRARY_PATH"] = "/opt/homebrew/lib"
+            # Re-verify interlocks & generation right before Popen so an E-STOP during setup cannot be bypassed!
+            with self.lock:
+                with self._proc_lock:
+                    if not self.detached_bench_mode or self.power_state in ("LIFTING", "LIFTED", "PAUSED") or self._cal_gen != start_gen:
+                        raise PermissionError("Calibration aborted before launch (E-STOP or bench mode cleared)")
+                    self._cal_gen += 1
+                    my_gen = self._cal_gen
+                    proc = subprocess.Popen(
+                        [str(LEGACY_PY), "-c", script],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+                        text=True,
+                        env=env,
+                    )
+                    self._cal_proc = proc
+                    self._cal_board = board
+                    self._cal_axis = axis
+                self._last_heartbeat = time.monotonic()
+        except Exception:
+            with self.lock:
+                self.cal_status["running"] = False
+            raise
 
         def _cal_reader() -> None:
             assert proc.stdout is not None
@@ -1558,8 +1631,8 @@ except Exception:
                 line = line.rstrip()
                 if line.startswith("RESULT:"):
                     try:
-                        res_obj = json.loads(line[7:])
-                    except json.JSONDecodeError:
+                        res_obj = json.loads(line[7:], parse_constant=_reject_nonfinite)
+                    except (json.JSONDecodeError, ValueError):
                         pass
                 else:
                     with self.lock:
@@ -1679,6 +1752,10 @@ class Handler(BaseHTTPRequestHandler):
             if origin and ALLOWED_ORIGINS and origin not in ALLOWED_ORIGINS:
                 self._send_json({"ok": False, "error": f"Forbidden cross-origin request: {origin}"}, status=403)
                 return False
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sfs == "cross-site":
+                self._send_json({"ok": False, "error": "Forbidden cross-site request"}, status=403)
+                return False
         if is_post:
             if self.headers.get("Transfer-Encoding"):
                 self._send_json({"ok": False, "error": "Transfer-Encoding not supported"}, status=411)
@@ -1731,17 +1808,18 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/events":
-            # SSE streams are long-lived: remove the 5 s request read timeout
+            with RIG.lock:
+                if len(RIG.subscribers) >= 16:
+                    self._send_json({"ok": False, "error": "Too many SSE subscribers"}, status=429)
+                    return
+                q: queue.Queue = queue.Queue(maxsize=4)
+                RIG.subscribers.append(q)
             self.connection.settimeout(None)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
             self.end_headers()
-            q: queue.Queue = queue.Queue(maxsize=4)
-            with RIG.lock:
-                RIG.subscribers.append(q)
-                RIG._last_heartbeat = time.monotonic()
             try:
                 self.wfile.write(f"data: {json.dumps(RIG.get_snapshot(), allow_nan=False)}\n\n".encode("utf-8"))
                 self.wfile.flush()
@@ -1847,9 +1925,9 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/pose":
                 with RIG.lock:
-                    if RIG.transport != "sim" and RIG.power_state == "PAUSED":
-                        raise PermissionError("Rig is FROZEN (PAUSED) — resume or park before changing pose.")
-                    if RIG.transport != "sim" and not RIG.armed and RIG.power_state in ("LIFTING", "LIFTED"):
+                    if RIG.transport != "sim" and RIG.power_state in ("LIFTING", "PAUSED"):
+                        raise PermissionError(f"Cannot modify pose while rig is {RIG.power_state} — wait for lift or park/resume first.")
+                    if RIG.transport != "sim" and not RIG.armed and RIG.power_state == "LIFTED":
                         raise PermissionError("Hardware is DISARMED while lifted — park or arm before changing pose.")
                     if "streaming" in body:
                         want_stream = bool(body["streaming"])
@@ -1866,6 +1944,7 @@ class Handler(BaseHTTPRequestHandler):
                             RIG.pose[k] = _finite_float(body[k], lo, hi, k)
                             pose_touched = True
                     if pose_touched:
+                        RIG.wave["mode"] = "off"
                         RIG.axis_override = False
                 RIG.broadcast_state()
                 self._send_json({"ok": True})
@@ -1878,6 +1957,9 @@ class Handler(BaseHTTPRequestHandler):
                 clean_vals = [_finite_int(v, 0, 65535, f"axis[{i}]") for i, v in enumerate(vals)]
                 with RIG.lock:
                     RIG.require_bench_mode_if_hw("Direct Individual Axis Override")
+                    if RIG.transport != "sim" and RIG.power_state in ("LIFTING", "PAUSED"):
+                        raise PermissionError(f"Cannot modify raw axes while rig is {RIG.power_state}.")
+                    RIG.wave["mode"] = "off"
                     RIG.axis_override = True
                     RIG.target_axes_u16 = clean_vals
                 RIG.broadcast_state()
