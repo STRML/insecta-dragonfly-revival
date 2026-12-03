@@ -438,16 +438,22 @@
 
     // Top status pills
     const pTr = $("pillTransport");
-    pTr.className = "pill " + (s.transport === "sim" ? "warn" : "ok");
+    pTr.className = "pill pill-btn " + (s.transport === "sim" ? "warn" : "ok");
     $("pillTransportText").textContent = s.transport === "udp"
-      ? `UDP ${s.udp_target_ip}:${s.udp_port}`
+      ? `OUT: UDP ${s.udp_target_ip}:${s.udp_port} ▾`
       : s.transport === "cdc"
-        ? `USB CDC (${s.cdc_port.split("/").pop()})`
-        : "SIM (DRY-RUN)";
+        ? `OUT: USB (${s.cdc_port.split("/").pop()}) ▾`
+        : "OUT: SIM (NO RIG) ▾";
 
     const pPow = $("pillPower");
     pPow.className = "pill " + (s.power_state === "LIFTED" ? "ok" : s.power_state === "ESTOPPED" ? "danger" : "warn");
-    $("pillPowerText").textContent = s.power_state;
+    const powLabel = {
+      LIFTED: "RIG: LIFTED (P3)",
+      PARKED: "RIG: PARKED (P2)",
+      PAUSED: "RIG: PAUSED (P1)",
+      ESTOPPED: "RIG: E-STOPPED",
+    }[s.power_state] || `RIG: ${s.power_state}`;
+    $("pillPowerText").textContent = powLabel;
 
     // 3D viewport + HUD
     drawHexapod(s);
@@ -565,6 +571,9 @@
       if (btn) switchTab(btn.dataset.tab);
     });
 
+    // Click transport pill to jump straight to Transport & FlyPT tab
+    $("pillTransport").addEventListener("click", () => switchTab("transport"));
+
     // Topbar Power
     $("btnLift").addEventListener("click", () => api("/api/power", { action: "lift" }));
     $("btnPark").addEventListener("click", () => api("/api/power", { action: "park" }));
@@ -601,11 +610,22 @@
 
     // Wave generator
     document.querySelectorAll(".wave-btn").forEach((b) => {
-      b.addEventListener("click", () => api("/api/wave", {
-        mode: b.dataset.wave,
-        amplitude: parseInt($("waveAmp").value, 10) / 100,
-        freq_hz: parseInt($("waveFreq").value, 10) / 100,
-      }));
+      b.addEventListener("click", async () => {
+        const mode = b.dataset.wave;
+        if (mode !== "off" && serverState?.power_state !== "LIFTED") {
+          if (serverState?.transport === "sim") {
+            await api("/api/power", { action: "lift" });
+          } else {
+            showToast("Rig is not lifted — click P3 Lift [L] first before starting a wave.");
+            return;
+          }
+        }
+        api("/api/wave", {
+          mode,
+          amplitude: parseInt($("waveAmp").value, 10) / 100,
+          freq_hz: parseInt($("waveFreq").value, 10) / 100,
+        });
+      });
     });
     $("waveAmp").addEventListener("input", () => {
       $("valWaveAmp").textContent = `${$("waveAmp").value}%`;
@@ -719,7 +739,7 @@
     const es = new EventSource("/api/events");
     es.onopen = () => {
       $("pillConn").className = "pill ok";
-      $("pillConnText").textContent = "LINK OK";
+      $("pillConnText").textContent = "SERVER OK";
     };
     es.onmessage = (ev) => {
       try {

@@ -17,9 +17,9 @@
     </div>
 
     <div class="status-pills">
-      <div id="pillConn" class="pill"><span class="dot"></span><span id="pillConnText">SSE...</span></div>
-      <div id="pillTransport" class="pill"><span class="dot"></span><span id="pillTransportText">SIM</span></div>
-      <div id="pillPower" class="pill warn"><span class="dot"></span><span id="pillPowerText">PARKED</span></div>
+      <div id="pillConn" class="pill" title="Browser connection to local Python backend"><span class="dot"></span><span id="pillConnText">UI...</span></div>
+      <button id="pillTransport" class="pill pill-btn" title="Click to switch output transport (Sim / Ethernet UDP / USB CDC)"><span class="dot"></span><span id="pillTransportText">OUT: SIM (NO RIG)</span></button>
+      <div id="pillPower" class="pill warn" title="Rig motion state (P3 Lift / P2 Park / P1 Pause)"><span class="dot"></span><span id="pillPowerText">RIG: PARKED</span></div>
     </div>
 
     <div class="power-controls">

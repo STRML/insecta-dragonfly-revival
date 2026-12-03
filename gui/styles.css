@@ -102,6 +102,8 @@ button, input, select {
   color: var(--muted);
   white-space: nowrap;
 }
+.pill-btn { cursor: pointer; }
+.pill-btn:hover { border-color: #60a5fa; filter: brightness(1.15); }
 .pill .dot {
   width: 7px;
   height: 7px;
