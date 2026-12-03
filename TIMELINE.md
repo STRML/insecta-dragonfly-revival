@@ -1,0 +1,108 @@
+# Timeline: reviving my Insecta Dragonfly (2019-2026)
+
+A chronological log of what happened from ordering an Insecta Tech Dragonfly 6-DOF motion simulator in 2019 to cracking its locked STM32 firmware and putting it back on the bench in December 2026.
+
+---
+
+## 2019 - The order
+
+- **September 2019:** Ordered a Dragonfly 6-DOF Stewart-platform motion simulator from Insecta Tech (Robson CNC, Pretoria, South Africa). At the time Insecta was transitioning from early belt-driven prototypes (documented by `Red_shift` on XSimulator in January 2019) to compact ballscrew actuators driven by three `ODrive v3.6-24V` controllers.
+
+## 2020 - COVID delays and a redesign that never shipped
+
+- **June 2020:** Received a progress update describing parallel actuator production, COVID air-freight bottlenecks, a planned Android setup tablet, and a complete custom electronics pivot (TI motor-control MCU, 50 kHz GaNFET power stage, iC-Haus 22.7-bit hollow-shaft optical encoder, 20 mm pitch ballscrews).
+- None of that custom TI/iC-Haus hardware ever shipped on my unit. When the rig eventually arrived, it was built on three off-the-shelf `ODrive v3.6-24V` boards, `ams AS5047P` 4096-CPR magnetic encoders, and `15 mm` pitch ballscrews.
+
+## 2021 - Delivery with zero documentation
+
+- **Late 2021:** Two years after ordering, the crate arrived at a US port with zero shipping notice, zero documentation, zero software, and no calibration sheet. Clearing customs took four months, and the rig had minor shipping damage. Another Dragonfly owner (`Will974`) later told me the founder mentioned my unit may have been the last Dragonfly Insecta ever built.
+- With no manual, assembly had to be worked out from reference photos (`Base.png`, `Platform.png`) alone.
+
+## April-May 2023 - First assembly and discovering the UDP protocol
+
+- **April 23, 2023:** Got an email reply confirming the rig's Ethernet port listens for plain ASCII commands over UDP port `20108`: `P3` to lift to center height and `P2` to park.
+- **April 29 - May 5, 2023:** Assembled the Y-frame base, mounted the central PSU housing, bolted up the six actuators, and rigged the upper platform pushrods in the basement.
+
+<table>
+  <tr>
+    <td><img src="photos/01-base-frame-assembly-2023.jpg" alt="Y-frame base layout on basement floor in April 2023" width="430"><br><sub>April 29, 2023: base Y-frame layout</sub></td>
+    <td><img src="photos/02-hexapod-first-assembly-2023.jpg" alt="First full mechanical assembly of the Dragonfly hexapod in May 2023" width="430"><br><sub>May 2, 2023: first full mechanical assembly</sub></td>
+  </tr>
+</table>
+
+## August 2023 - First lift, uneven axes, and firmware loss
+
+- **August 21-22, 2023:** Connected FlyPT Mover over UDP `255.255.255.255:20108` and got the rig to lift on all six actuators for the first time.
+- Motion was immediately flaky: pairs of actuators lagged behind each other, rose to different heights, or refused to wake up. Soon after, one of the three ODrive boards (Board 5-6) lost its working firmware state.
+
+<table>
+  <tr>
+    <td><img src="photos/03-rig-lifted-all-six-axes-2023.jpg" alt="Dragonfly lifted on all six axes with amber LEDs glowing" width="430"><br><sub>August 21, 2023: first full lift on all six axes</sub></td>
+    <td><img src="photos/04-rig-lifted-flypt-mover-2023.jpg" alt="Dragonfly lifted while driven by FlyPT Mover on laptop" width="430"><br><sub>August 22, 2023: testing poses with FlyPT Mover</sub></td>
+  </tr>
+</table>
+
+## October-November 2023 - Backups, ST-Link dump, and radio silence
+
+- **October 15-16, 2023:** Pulled JSON backups from the working boards (`odrive/axis1-2.json`, `odrive/axis3-4.json`) via `odrivetool`, opened the central electronics bay, and used an ST-Link V2 to dump `odrive/firmware-axis-56.bin` (1 MB) from Board 5-6.
+- At the time I assumed the readback had failed or was unusable because flashing stock ODrive firmware onto the broken board wouldn't make it respond to the rig, and flashing copied firmware onto another board didn't work either.
+- **November 2023:** The founder told me he had lost the source code for his custom ODrive firmware, said he was rewriting it and would send it "tomorrow," and then stopped answering all email permanently.
+
+<table>
+  <tr>
+    <td><img src="photos/05-central-electronics-bay-2023.jpg" alt="Central electronics bay showing ODrive board and rectifier banks" width="430"><br><sub>Central bay: ODrive v3.6-24V, brake resistor, rectifier/cap banks</sub></td>
+    <td><img src="photos/06-toroidal-psu-and-bridge-2023.jpg" alt="Toroidal transformer and Ethernet-to-UART bridge PCB inside central housing" width="430"><br><sub>Toroidal transformer and Ethernet-to-UART bridge PCB</sub></td>
+  </tr>
+</table>
+
+## February-June 2024 - XSimulator community and "Project Phoenix"
+
+- **February 18, 2024:** Posted on XSimulator ([thread 18533](https://www.xsimulator.net/community/threads/reading-back-odrive-3-6-24v-firmware.18533/)) asking how to clone firmware off a working `ODrive 3.6 24V`.
+- **April 28 - May 21, 2024:** XSimulator member `PeterW` (`Wickie`) volunteered to help migrate the rig onto official stock ODrive firmware ("Project Phoenix"). From my JSON backups he worked out the actuator specs I didn't have (`15 mm` ballscrew pitch, `4` pole pairs, `4096` CPR encoders) and wrote a full setup and PID-tuning procedure for high-pitch ballscrews.
+- **June 23, 2024:** `Will974` confirmed why cloning had failed: Insecta generated per-board serial-locked firmwares that refused to run on any other ODrive board.
+- Pulling all six heavy actuators off the platform to bench-calibrate them one by one stalled out while life took over, and the rig sat untouched in the basement.
+
+## January 2026 - Community ODrive 0.5.6 6-DOF fork
+
+- **January 23, 2026:** XSimulator user `chiarelloa` ([thread 19828](https://www.xsimulator.net/community/threads/wip-6dof-odrive-bldc-cnc-diy-build.19828/)) dropped the old Insecta/SilentChill firmware due to streaming freezes and published a patched open-source ODrive `0.5.6` tree (`ODriveFirmware-0.5.6-MODIFIED-SRC.tar.gz`) adding `trav_lower_lim` / `trav_upper_lim` soft travel limits.
+- Its precompiled binaries were built for `v3.6-56V` (fatal to flash on `v3.6-24V` hardware), but the source tree gave a clean path to compile a native `v3.6-24V` build.
+
+## December 2, 2026 - Cracking the firmware and powering back on
+
+Everything clicked in a single teardown and reverse-engineering session:
+
+1. **The October 2023 ST-Link dump was completely intact.** Disassembling `odrive/firmware-axis-56.bin` with `arm-none-eabi-objdump` revealed:
+   - Base firmware: ODrive `0.4.8-dev` (`0x000000`..`0x02d5ff`, 185,856 bytes), `UART4` at `460,800` baud.
+   - Custom ASCII command jump table (`0x08021854`): `P0`-`P3`, `A`, `G`, `T 48` (RPM), `T 100` (4-channel bump), `E2` (throttle), `C` (config/telemetry), `x` (test move), `c8` (serial query).
+   - **The exact 64-bit serial lock:** `ASCII_protocol_process_line()` at `0x08021808` compares live STM32 `serial_number` (`0x20001388`) against `0x0000207835843056` at `0x0219a0` and branches at `0x02181a` (`12 d0` = `beq.n`). Flipping one byte (`12 d0` -> `12 e0`) removes the lock across the entire firmware.
+   - Sector 11 (`0x0e1680`) still held Board 5-6's original factory calibration (`drive_id = 122`, `offset = 4077 / -3638`, `R = 0.0315 / 0.0293 Ohm`, `L = 89.3 / 87.9 uH`).
+2. **Root-caused the 2023 uneven lift and lag:**
+   - `axis1-2.json` and `axis3-4.json` both had `drive_id = 120` (Board 3-4 should be `121`).
+   - Board 1-2 ran `vel_limit = 204800`, while Boards 3-4 and 5-6 were capped at `10000` (20x slower).
+   - Board 5-6 had `trav_upper_lim = 177000` instead of `140000` (+26% extra height).
+   - Insecta's July 2021 calibration PDF had a copy-paste typo writing `encoder.config.pre_calibrated = 1` twice instead of setting `motor.config.pre_calibrated = 1`.
+3. **Teardown and full hardware inventory:**
+   - Photographed all three bays counterclockwise: all three boards confirmed `24V ODRIVE V3.6`, daisy-chained on a shared white/grey `GPIO1/GPIO2` UART4 bus (with bare-copper splices hovering over Boards 3-4 and 5-6 that need insulation).
+   - Opened the detached Axis 6 endcap and identified the encoder PCB as a genuine **ams `AS5047P-TS_EK_AB` V5.0** magnetic encoder (`4096 CPR` ABI + index), with crusty solder joints on header `P2` and frayed braided sleeve to clean up before reassembly.
+4. **Built both revival paths:**
+   - Patched, NVM-stripped Insecta `0.4.8-dev` images (`tools/patch_insecta_fw.py`).
+   - Recompiled `chiarelloa`'s open-source ODrive `0.5.6` from scratch for `v3.6-24V` (`tools/build_odrive_056_24v.py`, verified `11.0f` voltage-divider constant `0x3c113333` in the ELF).
+5. **Powered the rig back on:**
+   - Connected USB to the front-left board (brown phase wires). Live probe confirmed `serial_number = 0x0000207835843056` (exact match to the 2023 dump - 100% Board 5-6), `vbus_voltage = 20.968 V`, currently running mainline `0.5.6` from my earlier recovery attempt.
+   - `axis0` (Axis 5) booted straight into `CLOSED_LOOP_CONTROL` with zero errors (`offset = 4074`, matching the 2023 Sector 11 NVM's `4077`). `axis1` (Axis 6) sits in `IDLE` waiting on its detached `AS5047P` endcap.
+
+<table>
+  <tr>
+    <td><img src="photos/10-board56-odrive-brown-wires-2026.jpg" alt="Board 5-6 ODrive v3.6 24V with brown phase wires" width="430"><br><sub>Board 5-6 (brown phase wires, serial 0x0000207835843056)</sub></td>
+    <td><img src="photos/12-detached-actuator-ballscrew-2026.jpg" alt="Detached Axis 6 actuator showing 15 mm ballscrew and dual guide rods" width="430"><br><sub>Detached Axis 6 actuator: 15 mm pitch ballscrew and dual guide rods</sub></td>
+  </tr>
+</table>
+
+---
+
+## Up next
+
+1. Probe Boards 1-2 and 3-4 over USB and dump their raw 1 MB flash via ST-Link before touching them.
+2. Clean/reflow Axis 6's `AS5047P` endcap (`P2` header), insulate the exposed UART4 splices above Boards 3-4 and 5-6, and re-seat the endcap.
+3. Flash Board 5-6 back to Insecta `0.4.8-dev`, unify all three boards' configs (`drive_id` `120`/`121`/`122`, `trav_upper_lim = 140000`, `vel_limit = 204800`), bench-calibrate Axis 6, and verify a clean `P3`/`P2` 6-DOF lift.
+4. Once Track A is flying smoothly, decide whether to stay on unlocked `0.4.8-dev` or migrate all three boards to our compiled open-source `0.5.6` (`v3.6-24V`) build.

@@ -1,0 +1,68 @@
+# CLAUDE.md — Insecta Dragonfly Restoration Repo
+
+## 1. Privacy & Publication Hygiene (MANDATORY)
+
+- **NEVER commit personal/private data or unstripped EXIF/GPS photos.**
+- All private local notes, raw unstripped media (`/img/`, `*.HEIC`, `*.MOV`, `*.MP4`, `*.3gp`), and local per-board flash backups (`odrive/backups/`) stay local-only.
+- Any new photos added to `photos/` for public docs MUST be converted and stripped of all EXIF/GPS/XMP metadata (`magick <src> -auto-orient -resize 1600x1600\> -strip -quality 84 photos/<dst>.jpg`) and verified to contain zero `Exif` or `GPS` tags before committing.
+- Never commit personal phone numbers, personal email addresses, home addresses, private cloud share links, or verbatim private DMs without consent.
+
+---
+
+## 2. Critical Hardware & Firmware Safety Rules
+
+Never recommend or generate commands/binaries that violate these hardware invariants:
+
+1. **Board Hardware Is `ODrive v3.6-24V` — NOT `48V` / `56V`!**
+   - Verified directly from board silkscreen (`24V ODRIVE V3.6`, see `photos/06-toroidal-psu-and-bridge-2023.jpg` and `photos/08-board12-odrive-softstart-2026.jpg`) and overvoltage trip (`25.0–25.92 V`).
+   - **NEVER flash the precompiled `.hex` or `.dfu` files from `odrive/wip-6dof-odrive-firmware.zip`** — they were built with `CONFIG_BOARD_VERSION=v3.6-56V`. Recompile from `ODriveFirmware-0.5.6-MODIFIED-SRC.tar.gz` with `CONFIG_BOARD_VERSION=v3.6-24V` before flashing.
+   - **NEVER load `odrive-config-*.json` from `wip-6dof-odrive-firmware.zip`** onto Sam's rig (those are for 48V, 7-pole-pair, 8192-CPR, 10 mm-pitch hardware).
+2. **Sam's Motor & Actuator Parameters:**
+   - `pole_pairs = 4` (NOT 7)
+   - `encoder.config.cpr = 4096` (NOT 8192), `use_index = True`
+   - Ballscrew pitch = **`15.0 mm`** (high pitch → back-drives under gravity, high current up to 70 A peak, sensitive PID tuning!)
+   - Soft travel limit = `140,000 counts` = **`34.18 turns`** (`~512.7 mm` at 15 mm pitch). On ODrive `0.5.6` (turns units), keep `trav_upper_lim <= 34.0` (NOT `45.0`).
+   - **No physical endstop switches are installed** (`min_endstop.enabled = false`).
+3. **Calibration Safety:**
+   - Actuators MUST be **mechanically disconnected, horizontal, and extended ~10 cm** before running `AXIS_STATE_FULL_CALIBRATION_SEQUENCE`.
+   - **NEVER swap the 3 motor phase wires** after saving `pre_calibrated = True` (causes instant runaway / MOSFET or brake resistor destruction).
+   - **Note Jon's July 2021 PDF typo:** `reference/actuator-calibration-2021-07.pdf` steps 5c & 6c mistakenly say `encoder.config.pre_calibrated = 1` twice — you MUST set both `encoder.config.pre_calibrated = True` AND `motor.config.pre_calibrated = True`, and always enter `AXIS_STATE_IDLE` before `odrv0.save_configuration()`.
+4. **Never Flash Raw 1 MB `firmware-axis-56.bin` Across Boards:**
+   - Bytes `0x0c0000`–`0x0fffff` contain Board 5–6's NVM calibration (encoder offsets, motor R/L, `drive_id = 122`). Always strip to `0x000000`–`0x02d5ff` (185,856 bytes) before patching/flashing another board.
+
+---
+
+## 3. Verified Technical Reference (Quick Lookup for Agents)
+
+### `odrive/firmware-axis-56.bin` (Insecta Custom ODrive `0.4.8-dev`)
+- Verified 1,048,576-byte full STM32F405 flash dump (SHA-256 prefix `ab7ae98a67b75ed9`).
+- **Code/rodata:** `0x000000`–`0x02d5ff` (185,856 bytes, loaded at `0x08000000`, `MSP=0x20020000`, `Reset_Handler=0x0800c79d`).
+- **Base version:** `fw_version = 0.4.8` (`unreleased = 1`, bytes at `0x02a64f`–`0x02a652`).
+- **UART4 baud rate:** `460800` (`MX_UART4_Init` at `0x08004b1c`).
+- **Serial-number lock (`ASCII_protocol_process_line` at `0x08021808`):**
+  - Reads 64-bit `serial_number` from RAM `0x20001388` (populated from STM32 `UID_BASE` `0x1FFF7A10` at boot).
+  - Compares against hardcoded `uint64_t` at file offset **`0x0219a0`**: `56 30 84 35 78 20 00 00` (`0x0000207835843056`).
+  - Branch at file offset **`0x02181a`**: `12 d0` (`beq.n 0x08021842`). Patching to **`12 e0`** (`b.n 0x08021842`) removes the board lock completely; alternatively patch the 8 bytes at `0x0219a0` to the target board's `odrv0.serial_number`.
+  - When locked, all ASCII commands except `c8` (`D1 T999 0 <serial_number>`) are silently dropped.
+- **Axis Routing (`axis0.controller.config.drive_id`):**
+  - `120` → `A 1` (axis0) & `A 2` (axis1)
+  - `121` → `A 3` (axis0) & `A 4` (axis1) *(Note: `odrive/axis3-4.json` was erroneously set to `120`!)*
+  - `122` → `A 5` (axis0) & `A 6` (axis1)
+  - `1..6` → single-axis mode (`A <drive_id>` on axis0)
+- **Custom UART ASCII Commands:** `A %u %f`, `P %u` (`0`=run, `1`=pause, `2`=park, `3`=lift to center), `G %u %f %f %f %f %f %f`, `T %u %f %f %f %f` (`T 48`=RPM, `T 100`=4× bump), `E%u %f` (`E2`=throttle `0..1`), `C %u %u ...`, `x %u %f %f`, `c8`.
+- **Recovered Axis 5–6 Original NVM (Sector 11 `+0x1680`):**
+  - `drive_id = 122`, `trav_upper_lim = 177000`, `vel_limit = 10000`, `axis0.encoder.offset = 4077`, `axis1.encoder.offset = -3638`, `axis0 R/L = 0.03147 Ω / 89.34 µH`, `axis1 R/L = 0.02930 Ω / 87.87 µH`.
+
+### FlyPT Mover Geometry Warning
+- `DragonFly_Info base/DragonFly.Mover` uses `L1=1030, L2=125, L3=125, L4=1030, Middle=1025, Range=200` (mm) over UDP `255.255.255.255:20108`.
+- PeterW's stock ODrive 3.6.0 Beta Mover profile uses placeholder dimensions (`1500 / 105 / 105 / 1500 / 1150 / 430`) and pairs `(Axis6, Axis1)`, `(Axis2, Axis3)`, `(Axis4, Axis5)` — verify physical dimensions and COM-port axis pairing before powering on!
+
+---
+
+## 4. Knowledge Base Navigation & Conventions
+
+- The authoritative structured knowledge base lives under **`kb/`**, indexed at **[kb/index.md](./kb/index.md)**.
+- Step-by-step restoration & commissioning plans live under **`plans/`**, indexed at **[plans/README.md](./plans/README.md)**.
+- Maintain **leaf-node hygiene**: keep each topic focused in its own file under `kb/{history,hardware,firmware,procedures,communications}/` and update `kb/index.md` whenever adding new nodes.
+- When documenting reverse-engineering or hardware claims, clearly distinguish **verified/seen** (cite file/offset/photo/JSON key) from **inferred** or **unconfirmed**.
+- Treat original archival files (`odrive/`, `DragonFly_Info base/`, `reference/`) as **read-only archival evidence** — do not overwrite originals; put derived/patched artifacts (e.g., patched `.bin` files or build scripts) in a clearly separated directory like `build/` or `tools/`.

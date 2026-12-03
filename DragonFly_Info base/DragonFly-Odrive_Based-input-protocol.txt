@@ -1,0 +1,28 @@
+Generic software configuration instructions:
+
+P3 - This command lifts the machine into the center position.
+P2 - This command lowers the machine into the parked position.
+
+First 6 values after A is the actuator motion command
+A <Axis1a> <Axis2a> <Axis3a> <Axis4a> <Axis5a> <Axis6a> 
+
+Following this we have some further parameters for setting and tuning the machine:
+
+<RPM> - The engine RPM, if using mover it can be configured with a bit value which is 14 bits wide and the car engine rpm should be mapped to it.
+
+<ACCELERATOR> - The throttle position, requires a float or integer of 0 - 100, this will change the rpm effect based on the throttle position.
+
+<VEL LIMIT> - Maximum speed at which the machine will move, value is an integer of 10 - 100.
+
+<ACCELERATION> - Maximum acceleration of the machine, value is an integer of 10 - 100.
+
+<GAIN> - How closely the machine will follow the software calculated output, value is an integer of 10 - 100.
+
+<RESPONSE> - Raw current output to the motor based on input, value is an integer of 10 - 100.
+
+<RPM GAIN> - Strength of the engine vibrations, value is an integer from 0 - 100.
+
+<TRAVEL> - Amount of travel the machine will have, value is an integer from 10 - 100.
+
+It is suggested for any new profile to start with all values other than travel at 50.
+

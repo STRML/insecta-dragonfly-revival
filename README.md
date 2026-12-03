@@ -1,0 +1,129 @@
+# Reviving an Insecta Dragonfly 6-DOF motion simulator
+
+[![Hardware](https://img.shields.io/badge/hardware-3x%20ODrive%20v3.6--24V-red)](kb/hardware/electronics-and-power.md)
+[![MCU](https://img.shields.io/badge/MCU-STM32F405RGT6-blue)](kb/firmware/insecta-odrive-0.4.8-analysis.md)
+[![Protocol](https://img.shields.io/badge/protocol-UDP%2020108%20%E2%86%92%20UART4%20460800-orange)](kb/firmware/protocol-udp-and-uart.md)
+[![Status](https://img.shields.io/badge/status-bench%20bring--up%20in%20progress-brightgreen)](TIMELINE.md)
+
+My journey reviving an abandoned **Insecta Tech Dragonfly** 6-DOF Stewart-platform motion simulator - from an undocumented 2021 delivery and a vanished vendor to disassembling its STM32 firmware, bypassing a hardcoded 64-bit board lock with a 1-byte patch, and building an open-source ODrive `0.5.6` (`v3.6-24V`) replacement.
+
+If you own a stranded Insecta Dragonfly, Fire Ant, or ODrive-based 6-DOF rig, everything in this repo is here so you don't spend five years staring at a 100 kg paperweight.
+
+<p align="center">
+  <img src="photos/03-rig-lifted-all-six-axes-2023.jpg" alt="Insecta Tech Dragonfly 6-DOF Stewart platform lifted on all six ballscrew actuators" width="900">
+</p>
+
+## The short version
+
+I ordered this Dragonfly in September 2019 from Insecta Tech (Robson CNC, Pretoria, South Africa). It showed up two years later with zero documentation, zero software, and no calibration sheet. By late 2023, one of the three `ODrive v3.6-24V` boards had lost its firmware, the vendor told me he had lost his custom firmware source code, and then he stopped replying entirely. `insecta.tech` is gone.
+
+In December 2026 I went back through my old backups, including a 1 MB ST-Link dump (`odrive/firmware-axis-56.bin`) I had pulled in October 2023 and thought had failed. It didn't fail. The full custom ODrive `0.4.8-dev` binary and original Sector 11 NVM were sitting intact inside that file the entire time.
+
+Disassembling it explained every single mystery:
+
+1. **Why boards couldn't be cloned:** `ASCII_protocol_process_line()` at `0x08021808` compares the STM32's 64-bit hardware `serial_number` against a literal baked into flash at `0x0219a0`. On a mismatch, USB `odrivetool` still works, while every motion command over UART is silently dropped.
+2. **Why the rig lifted unevenly and lagged for years:** The three boards shipped with conflicting configs - Board 1-2 and Board 3-4 both had `drive_id = 120`, Board 3-4 and 5-6 were capped at `vel_limit = 10000` (20x slower than Board 1-2's `204800`), and Board 5-6 had `trav_upper_lim = 177000` (+26% taller than `140000` on Axes 1-4).
+3. **Why Board 5-6 stopped responding to the rig:** I had flashed mainline ODrive `0.5.6` onto it in 2024 while trying to recover it, which wiped Insecta's `460800`-baud `P2`/`P3`/`A`/`G` UART4 handler. Live USB probing on December 2, 2026 confirmed Board 5-6 is still alive at `20.97 V`, with `axis0` healthy in `CLOSED_LOOP_CONTROL` and `axis1` waiting on its detached `AS5047P` magnetic encoder endcap.
+
+Read the full story in **[TIMELINE.md](TIMELINE.md)**.
+
+## Hardware architecture
+
+```
+[PC: FlyPT Mover / test script]
+        |  UDP broadcast 255.255.255.255:20108 (ASCII: P3, P2, A ...)
+        v
+[PSU housing Ethernet-to-UART bridge]
+        |  Shared daisy-chained UART4 @ 460,800 baud (GPIO1/GPIO2 JST splices)
+        +---------------------------+---------------------------+
+        v                           v                           v
+[Board 1-2: ODrive v3.6-24V] [Board 3-4: ODrive v3.6-24V] [Board 5-6: ODrive v3.6-24V]
+  drive_id = 120               drive_id = 121               drive_id = 122
+  Yellow/Green phases          Blue phases                  Brown phases
+  Axis 1 (M0) / Axis 2 (M1)    Axis 3 (M0) / Axis 4 (M1)    Axis 5 (M0) / Axis 6 (M1)
+```
+
+| Subsystem | Verified spec | Evidence |
+|---|---|---|
+| Motor drivers | 3x `24V ODRIVE V3.6` (STM32F405RGT6, `50W 0.5 Ohm` brake resistors) | Board silkscreen (`photos/08..11`), live `odrivetool` probe |
+| Power supply | Custom toroidal transformer (`14/07/21`) + axial diode bus + `1000 uF 35V` cap banks + `8.2 Ohm` AC soft-start | `20.97 V` live bus reading on Board 5-6 |
+| Motors | Carbon-sleeved BLDC outrunners, offset enclosed belt head, `4` pole pairs, `R ~ 0.031 Ohm`, `L ~ 89 uH` | `axis1-2.json`, Sector 11 NVM, live calibration |
+| Encoders | Genuine ams `AS5047P-TS_EK_AB` V5.0 magnetic rotary encoders (`4096 CPR` ABI + index) | `photos/14-as5047p-magnetic-encoder-endcap-2026.jpg` |
+| Linear drive | `15 mm` pitch ballscrews, dual stainless guide rods, red bottom bumper, zero physical endstops | `photos/12-detached-actuator-ballscrew-2026.jpg` |
+| Soft travel limit | `140,000` counts = `34.18` turns (~`512.7 mm` at `15 mm` pitch) | `axis1-2.json`, `axis3-4.json` |
+
+<table>
+  <tr>
+    <td><img src="photos/07-rig-overview-teardown-2026.jpg" alt="Rig teardown overview with detached actuator and open electronics bay" width="430"><br><sub>December 2026 teardown: open central bay, Axis 6 detached</sub></td>
+    <td><img src="photos/08-board12-odrive-softstart-2026.jpg" alt="Board 1-2 ODrive v3.6 24V with 8.2 Ohm soft-start resistor" width="430"><br><sub>Board 1-2: 24V ODrive v3.6, yellow/green phases, 8.2 Ohm soft-start</sub></td>
+  </tr>
+  <tr>
+    <td><img src="photos/13-actuator-motor-belt-head-2026.jpg" alt="Actuator offset carbon-sleeved BLDC motor belt head" width="430"><br><sub>Offset enclosed belt-drive head and carbon-sleeved BLDC motor</sub></td>
+    <td><img src="photos/14-as5047p-magnetic-encoder-endcap-2026.jpg" alt="ams AS5047P-TS_EK_AB V5.0 magnetic encoder PCB inside red CNC endcap" width="430"><br><sub>ams AS5047P-TS_EK_AB V5.0 magnetic encoder inside red CNC endcap</sub></td>
+  </tr>
+</table>
+
+## Cracking the 64-bit serial lock
+
+Inside `odrive/firmware-axis-56.bin`, `ASCII_protocol_process_line()` reads the 64-bit STM32 `serial_number` from RAM (`0x20001388`) and compares it against an 8-byte literal at file offset `0x0219a0` (`0x0000207835843056` - which turned out to be Board 5-6's exact hardware serial). That check only exists in one place in the binary:
+
+```asm
+08021808: ldr  r3, [pc, #0x18c]   ; &serial_number (0x20001388)
+0802180a: ldrd r0, r1, [r3]       ; live 64-bit STM32 UID serial
+0802180e: ldrd r2, r3, [pc, #0x18c] ; hardcoded literal at 0x0219a0 (0x0000207835843056)
+08021812: eors r2, r0
+08021814: eors r3, r1
+08021816: orrs r3, r2
+08021818: cmp  r3, #0
+0802181a: beq.n 08021842          ; 12 d0 -> patch to 12 e0 (b.n 08021842)
+```
+
+- Patching `0x02181a` from `12 d0` (`beq.n`) to `12 e0` (`b.n`) unlocks the firmware for any `ODrive v3.6-24V` board.
+- Stripping flash to `0x000000`..`0x02d5ff` (185,856 bytes) removes Board 5-6's Sector 10/11 NVM so another board never inherits wrong encoder offsets or motor R/L.
+- `tools/patch_insecta_fw.py` automates both the NVM strip and either an unlocked build or a serial-retargeted build.
+
+Full disassembly and custom UART command table (`P0`-`P3`, `A`, `G`, `T 48`/`T 100`, `E2`, `C`, `x`, `c8`): [kb/firmware/serial-lock-and-cloning.md](kb/firmware/serial-lock-and-cloning.md) and [kb/firmware/protocol-udp-and-uart.md](kb/firmware/protocol-udp-and-uart.md).
+
+## Two revival tracks
+
+Both firmware tracks are built and verified in this repo:
+
+| | Track A: Patched Insecta `0.4.8-dev` | Track B: Open-source ODrive `0.5.6` (`v3.6-24V`) |
+|---|---|---|
+| Goal | Fastest path back to 6-DOF motion on original Ethernet/UDP wiring | Zero proprietary black-box firmware; full source + soft travel limits |
+| Artifact | `build/insecta-0.4.8/insecta-0.4.8-unlocked-no-nvm.bin` | `build/odrive-0.5.6-24v/ODriveFirmware_v3.6-24V-0.5.6-dragonfly.bin` |
+| Comms | Existing PSU Ethernet bridge (`UDP 20108` -> `UART4 460800`) | Direct USB or 3x `USR-TCP232-T2` (`115200` native ODrive ASCII) |
+| Configs | `build/configs/track-a-insecta-0.4.8/` (`drive_id` 120/121/122 unified) | `build/configs/track-b-odrive-0.5.6-24v/` (`trav_upper_lim <= 34.0` turns) |
+| Plan | [plans/01-track-a-revive-insecta-0.4.8.md](plans/01-track-a-revive-insecta-0.4.8.md) | [plans/02-track-b-open-source-odrive-0.5.6.md](plans/02-track-b-open-source-odrive-0.5.6.md) |
+
+> [!CAUTION]
+> **Do not flash `v3.6-56V` firmware onto a Dragonfly.** Community 6-DOF ODrive zips (including `odrive/wip-6dof-odrive-firmware.zip`) ship precompiled `.hex`/`.dfu` files built for `v3.6-56V` (`19x` bus voltage divider) and configs for 48V / 7 pole-pair / 8192 CPR / 10 mm pitch rigs. Dragonfly boards are `ODrive v3.6-24V` (`11x` divider, `4` pole pairs, `4096` CPR, `15 mm` pitch, no physical endstops). `tools/build_odrive_056_24v.py` recompiles from source with `CONFIG_BOARD_VERSION=v3.6-24V` and verifies the `11.0f` voltage-divider constant (`0x3c113333`) directly in the compiled ELF.
+
+## Current status
+
+- [x] Reverse-engineered `odrive/firmware-axis-56.bin` (version, UART4 baud rate, full command jump table, Sector 11 NVM, 64-bit serial lock)
+- [x] Audited all three boards' wiring, phase colors, power stage, and `AS5047P` encoder hardware
+- [x] Built local tooling: firmware patcher, NVM dump auditor, unified config generator, zero-`tup` ARM cross-compiler for `0.5.6` `v3.6-24V`, live USB & Ethernet probes, safe UDP/serial tester
+- [x] Powered up the rig (`20.97 V` bus healthy) and confirmed USB connection to Board 5-6 (`0x0000207835843056`)
+- [ ] Probe Boards 1-2 and 3-4 over USB + capture raw ST-Link flash backups
+- [ ] Clean/reflow Axis 6's `AS5047P` endcap solder joints, insulate exposed UART splices, and bench-calibrate Axis 6
+- [ ] Reflash Board 5-6, unify configs across all 3 boards, and run first synchronized `P3`/`P2` 6-DOF lift
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| [TIMELINE.md](TIMELINE.md) | Chronological story of the build, failures, dead ends, and reverse engineering (2019-2026) |
+| [kb/index.md](kb/index.md) | Structured technical knowledge base (hardware, firmware disassembly, protocols, calibration) |
+| [plans/README.md](plans/README.md) | Phased revival plans, safety gates, and bench checklists |
+| [tools/](tools/) | Python scripts for patching, auditing dumps, cross-compiling `0.5.6` `v3.6-24V`, probing live ODrives, and UDP/serial testing |
+| [build/](build/) | Ready-to-flash Track A / Track B `.bin`/`.hex` firmware images and unified JSON configs |
+| [DragonFly_Info base/](DragonFly_Info%20base/) | Original Insecta layout diagrams (`Base.png`, `Platform.png`), input protocol spec, and FlyPT Mover profile |
+| [photos/](photos/) | EXIF-stripped hardware and teardown photography (2023-2026) |
+
+## Safety notes if you are working on your own rig
+
+- Disconnect actuators and lay them horizontal before running `AXIS_STATE_FULL_CALIBRATION_SEQUENCE`. `15 mm` pitch ballscrews back-drive under gravity and the upper platform will drop if uncribbed.
+- Never swap motor phase wires after saving `pre_calibrated = True`.
+- Insecta's July 2021 calibration PDF has a copy-paste typo in steps 5c and 6c that sets `encoder.config.pre_calibrated = 1` twice instead of setting both `encoder.config.pre_calibrated` and `motor.config.pre_calibrated`. Use the corrected sequence in [kb/procedures/calibration-insecta-2021.md](kb/procedures/calibration-insecta-2021.md).
+- Check the daisy-chained `GPIO1/GPIO2` UART4 splices above the ODrive PCBs for bare copper before powering motion.

@@ -1,0 +1,242 @@
+{
+  "axis0": {
+    "config": {
+      "counts_per_step": 2.0,
+      "dir_gpio_pin": 2,
+      "enable_step_dir": false,
+      "ramp_up_distance": 12.566370964050293,
+      "ramp_up_time": 0.4000000059604645,
+      "spin_up_acceleration": 400.0,
+      "spin_up_current": 10.0,
+      "spin_up_target_vel": 400.0,
+      "startup_closed_loop_control": true,
+      "startup_encoder_index_search": true,
+      "startup_encoder_offset_calibration": false,
+      "startup_motor_calibration": false,
+      "startup_sensorless_control": false,
+      "step_gpio_pin": 1
+    },
+    "controller": {
+      "config": {
+        "charge_pump_enable": true,
+        "control_mode": 3,
+        "current_cont": 40.0,
+        "current_peak": 70.0,
+        "current_ramp_rate": 1600.0,
+        "dead_current": 30.0,
+        "dead_lift": 150.0,
+        "dead_speed": -2000.0,
+        "dead_timer": 24000.0,
+        "deadstop_calibrate": false,
+        "drive_id": 120,
+        "duty_cycle_limiter": true,
+        "duty_cycle_peak": 25.0,
+        "duty_cycle_time": 1.5,
+        "enable_current_vel_limit": true,
+        "input_bitrate": 16.0,
+        "pitch": 15.0,
+        "pos_gain": 1.0,
+        "rpm_gain": 0.2,
+        "setpoints_in_cpr": false,
+        "stroke": 600.0,
+        "trav_lower_lim": 0.0,
+        "trav_upper_lim": 140000.0,
+        "turns": 3000.0,
+        "vel_gain": 5.0,
+        "vel_integrator_gain": 100.0,
+        "vel_limit": 204800.0,
+        "vel_limit_tolerance": 0.0,
+        "vel_ramp_rate": 460800.0
+      }
+    },
+    "encoder": {
+      "config": {
+        "bandwidth": 1000.0,
+        "calib_range": 0.019999999552965164,
+        "center_offset": 0.0,
+        "cpr": 4096,
+        "enable_phase_interpolation": true,
+        "idx_search_speed": 10.0,
+        "ignore_illegal_hall_state": false,
+        "mode": 0,
+        "offset_float": -0.3076406717300415,
+        "offset": -1539,
+        "pre_calibrated": true,
+        "use_index": true,
+        "zero_count_on_find_idx": true
+      }
+    },
+    "motor": {
+      "config": {
+        "calibration_current": 36.0,
+        "current_control_bandwidth": 1000.0,
+        "current_lim": 70.0,
+        "current_max": 75.0,
+        "direction": -1,
+        "inverter_temp_limit_lower": 100.0,
+        "inverter_temp_limit_upper": 120.0,
+        "motor_type": 0,
+        "phase_inductance": 9.166271047433838e-05,
+        "phase_resistance": 0.03275446966290474,
+        "pole_pairs": 4,
+        "pre_calibrated": true,
+        "requested_current_range": 75.0,
+        "resistance_calib_max_voltage": 5.0
+      }
+    },
+    "sensorless_estimator": {
+      "config": {
+        "observer_gain": 1000.0,
+        "pll_bandwidth": 1000.0,
+        "pm_flux_linkage": 0.0015800000401213765
+      }
+    },
+    "trap_traj": {
+      "config": {
+        "A_per_css": 0.0,
+        "accel_limit": 5000.0,
+        "decel_limit": 5000.0,
+        "vel_limit": 20000.0
+      }
+    }
+  },
+  "axis1": {
+    "config": {
+      "counts_per_step": 2.0,
+      "dir_gpio_pin": 8,
+      "enable_step_dir": false,
+      "ramp_up_distance": 12.566370964050293,
+      "ramp_up_time": 0.4000000059604645,
+      "spin_up_acceleration": 400.0,
+      "spin_up_current": 10.0,
+      "spin_up_target_vel": 400.0,
+      "startup_closed_loop_control": true,
+      "startup_encoder_index_search": true,
+      "startup_encoder_offset_calibration": false,
+      "startup_motor_calibration": false,
+      "startup_sensorless_control": false,
+      "step_gpio_pin": 7
+    },
+    "controller": {
+      "config": {
+        "charge_pump_enable": true,
+        "control_mode": 3,
+        "current_cont": 40.0,
+        "current_peak": 70.0,
+        "current_ramp_rate": 1600.0,
+        "dead_current": 30.0,
+        "dead_lift": 150.0,
+        "dead_speed": -2000.0,
+        "dead_timer": 24000.0,
+        "deadstop_calibrate": false,
+        "drive_id": 120,
+        "duty_cycle_limiter": true,
+        "duty_cycle_peak": 25.0,
+        "duty_cycle_time": 1.5,
+        "enable_current_vel_limit": true,
+        "input_bitrate": 16.0,
+        "pitch": 15.0,
+        "pos_gain": 1.0,
+        "rpm_gain": 0.2,
+        "setpoints_in_cpr": false,
+        "stroke": 600.0,
+        "trav_lower_lim": 0.0,
+        "trav_upper_lim": 140000.0,
+        "turns": 3000.0,
+        "vel_gain": 5.0,
+        "vel_integrator_gain": 100.0,
+        "vel_limit": 204800.0,
+        "vel_limit_tolerance": 0.0,
+        "vel_ramp_rate": 460800.0
+      }
+    },
+    "encoder": {
+      "config": {
+        "bandwidth": 1000.0,
+        "calib_range": 0.019999999552965164,
+        "center_offset": 0.0,
+        "cpr": 4096,
+        "enable_phase_interpolation": true,
+        "idx_search_speed": 10.0,
+        "ignore_illegal_hall_state": false,
+        "mode": 0,
+        "offset_float": -0.2199687957763672,
+        "offset": -3674,
+        "pre_calibrated": true,
+        "use_index": true,
+        "zero_count_on_find_idx": true
+      }
+    },
+    "motor": {
+      "config": {
+        "calibration_current": 36.0,
+        "current_control_bandwidth": 1000.0,
+        "current_lim": 70.0,
+        "current_max": 75.0,
+        "direction": -1,
+        "inverter_temp_limit_lower": 100.0,
+        "inverter_temp_limit_upper": 120.0,
+        "motor_type": 0,
+        "phase_inductance": 8.676338620716706e-05,
+        "phase_resistance": 0.03008866310119629,
+        "pole_pairs": 4,
+        "pre_calibrated": true,
+        "requested_current_range": 75.0,
+        "resistance_calib_max_voltage": 5.0
+      }
+    },
+    "sensorless_estimator": {
+      "config": {
+        "observer_gain": 1000.0,
+        "pll_bandwidth": 1000.0,
+        "pm_flux_linkage": 0.0015800000401213765
+      }
+    },
+    "trap_traj": {
+      "config": {
+        "A_per_css": 0.0,
+        "accel_limit": 5000.0,
+        "decel_limit": 5000.0,
+        "vel_limit": 20000.0
+      }
+    }
+  },
+  "config": {
+    "brake_resistance": 0.47,
+    "dc_bus_overvoltage_trip_level": 25.92,
+    "dc_bus_undervoltage_trip_level": 8.0,
+    "enable_ascii_protocol_on_usb": true,
+    "enable_i2c_instead_of_can": false,
+    "enable_uart": true,
+    "gpio1_pwm_mapping": {
+      "endpoint": null,
+      "max": 0.0,
+      "min": 0.0
+    },
+    "gpio2_pwm_mapping": {
+      "endpoint": null,
+      "max": 0.0,
+      "min": 0.0
+    },
+    "gpio3_analog_mapping": {
+      "endpoint": null,
+      "max": 0.0,
+      "min": 0.0
+    },
+    "gpio3_pwm_mapping": {
+      "endpoint": null,
+      "max": 0.0,
+      "min": 0.0
+    },
+    "gpio4_analog_mapping": {
+      "endpoint": null,
+      "max": 0.0,
+      "min": 0.0
+    },
+    "gpio4_pwm_mapping": {
+      "endpoint": null,
+      "max": 0.0,
+      "min": 0.0
+    }
+  }
+}

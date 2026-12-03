@@ -1,0 +1,110 @@
+--- a/axis3-4_formatted.json
++++ b/axis1-2_formatted.json
+@@ -36,7 +36,7 @@
+                 "input_bitrate": 16.0,
+                 "pitch": 15.0,
+                 "pos_gain": 1.0,
+-                "rpm_gain": 0.20000000298023224,
++                "rpm_gain": 2.5,
+                 "setpoints_in_cpr": false,
+                 "stroke": 600.0,
+                 "trav_lower_lim": 0.0,
+@@ -44,9 +44,9 @@
+                 "turns": 3000.0,
+                 "vel_gain": 5.0,
+                 "vel_integrator_gain": 100.0,
+-                "vel_limit": 10000.0,
++                "vel_limit": 204800.015625,
+                 "vel_limit_tolerance": 0.0,
+-                "vel_ramp_rate": 10000.0
++                "vel_ramp_rate": 460800.0
+             }
+         },
+         "encoder": {
+@@ -59,8 +59,8 @@
+                 "idx_search_speed": 10.0,
+                 "ignore_illegal_hall_state": false,
+                 "mode": 0,
+-                "offset": 3733,
+-                "offset_float": 1.0482969284057617,
++                "offset": -1539,
++                "offset_float": -0.3076406717300415,
+                 "pre_calibrated": true,
+                 "use_index": true,
+                 "zero_count_on_find_idx": true
+@@ -71,13 +71,13 @@
+                 "calibration_current": 36.0,
+                 "current_control_bandwidth": 1000.0,
+                 "current_lim": 70.0,
+-                "current_max": 75.0,
+-                "direction": 1,
++                "current_max": 30.0,
++                "direction": -1,
+                 "inverter_temp_limit_lower": 100.0,
+                 "inverter_temp_limit_upper": 120.0,
+                 "motor_type": 0,
+-                "phase_inductance": 9.069194493349642e-05,
+-                "phase_resistance": 0.03237432241439819,
++                "phase_inductance": 9.166271047433838e-05,
++                "phase_resistance": 0.03275446966290474,
+                 "pole_pairs": 4,
+                 "pre_calibrated": true,
+                 "requested_current_range": 75.0,
+@@ -137,7 +137,7 @@
+                 "input_bitrate": 16.0,
+                 "pitch": 15.0,
+                 "pos_gain": 1.0,
+-                "rpm_gain": 0.20000000298023224,
++                "rpm_gain": 2.5,
+                 "setpoints_in_cpr": false,
+                 "stroke": 600.0,
+                 "trav_lower_lim": 0.0,
+@@ -145,9 +145,9 @@
+                 "turns": 3000.0,
+                 "vel_gain": 5.0,
+                 "vel_integrator_gain": 100.0,
+-                "vel_limit": 10000.0,
++                "vel_limit": 204800.015625,
+                 "vel_limit_tolerance": 0.0,
+-                "vel_ramp_rate": 10000.0
++                "vel_ramp_rate": 460800.0
+             }
+         },
+         "encoder": {
+@@ -160,8 +160,8 @@
+                 "idx_search_speed": 10.0,
+                 "ignore_illegal_hall_state": false,
+                 "mode": 0,
+-                "offset": -4014,
+-                "offset_float": 0.3850937485694885,
++                "offset": -3674,
++                "offset_float": -0.2199687957763672,
+                 "pre_calibrated": true,
+                 "use_index": true,
+                 "zero_count_on_find_idx": true
+@@ -172,13 +172,13 @@
+                 "calibration_current": 36.0,
+                 "current_control_bandwidth": 1000.0,
+                 "current_lim": 70.0,
+-                "current_max": 75.0,
++                "current_max": 30.0,
+                 "direction": -1,
+                 "inverter_temp_limit_lower": 100.0,
+                 "inverter_temp_limit_upper": 120.0,
+                 "motor_type": 0,
+-                "phase_inductance": 8.524200529791415e-05,
+-                "phase_resistance": 0.02964974381029606,
++                "phase_inductance": 8.676338620716706e-05,
++                "phase_resistance": 0.03008866310119629,
+                 "pole_pairs": 4,
+                 "pre_calibrated": true,
+                 "requested_current_range": 75.0,
+@@ -203,7 +203,7 @@
+     },
+     "config": {
+         "brake_resistance": 0.4699999988079071,
+-        "dc_bus_overvoltage_trip_level": 25.920001983642578,
++        "dc_bus_overvoltage_trip_level": 25.0,
+         "dc_bus_undervoltage_trip_level": 8.0,
+         "enable_ascii_protocol_on_usb": true,
+         "enable_i2c_instead_of_can": false,

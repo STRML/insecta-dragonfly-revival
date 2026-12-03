@@ -1,0 +1,22 @@
+# OS & editor artifacts
+.DS_Store
+~$*
+
+# Local private notes & raw unstripped media (public EXIF-stripped JPEGs live in photos/)
+/private/
+/img/
+*.HEIC
+*.heic
+*.MOV
+*.mov
+*.MP4
+*.mp4
+*.3gp
+
+# Local per-board raw backups & large compiler intermediates
+odrive/backups/
+odrive/firmware-full-5-6.bin
+odrive/firmware-0.5.6-odrive.elf
+odrive/ODriveFirmware_v3.5-24V-0.4.8.elf
+build/**/*.map
+build/**/*.elf
