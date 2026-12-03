@@ -1,8 +1,10 @@
-/* Dragonfly Mission Control — Interactive 3D Hexapod + Insecta 0.4.8-dev Console */
+/* Dragonfly Mission Control — Hardened 3D Hexapod + Insecta 0.4.8-dev Console */
 (() => {
   "use strict";
 
   const STORAGE_KEY = "dragonfly_mc_state_v1";
+  const LAYOUT_KEY = "dragonfly_layout_v1";
+  const CSRF_TOKEN = document.querySelector('meta[name="df-token"]')?.content || "";
   const BOARD_COLORS = ["#eab308", "#eab308", "#3b82f6", "#3b82f6", "#d97706", "#d97706"];
   const BOARD_LABELS = ["Bd 1-2 · ID 120", "Bd 1-2 · ID 120", "Bd 3-4 · ID 121", "Bd 3-4 · ID 121", "Bd 5-6 · ID 122", "Bd 5-6 · ID 122"];
 
@@ -13,20 +15,50 @@
   let camZoom = 1.0;
   let dragging = false;
   let lastMouse = { x: 0, y: 0 };
+  let initialSynced = false;
 
   const $ = (id) => document.getElementById(id);
 
+  function showEstopAlarm(msg) {
+    $("estopFailMsg").textContent = msg || "Cannot reach backend or hardware transport. HIT THE PHYSICAL AC MAINS CUTOFF IMMEDIATELY!";
+    $("estopFailBanner").classList.add("active");
+  }
+
   async function api(path, body = null) {
     const opts = body !== null
-      ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }
+      ? {
+          method: "POST",
+          headers: { "Content-Type": "application/json", "X-Dragonfly-Token": CSRF_TOKEN },
+          body: JSON.stringify(body),
+        }
       : { method: "GET" };
-    const res = await fetch(path, opts);
-    const data = await res.json();
-    if (!res.ok || data.ok === false) {
-      console.error("API error:", path, data);
-      showToast(data.error || `Request failed (${res.status})`);
+    try {
+      const res = await fetch(path, opts);
+      const data = await res.json();
+      if (!res.ok || data.ok === false) {
+        console.error("API error:", path, data);
+        if (path === "/api/power" && body?.action === "estop") {
+          showEstopAlarm(data.error || `E-STOP failed with HTTP ${res.status}`);
+        } else {
+          showToast(data.error || `Request failed (${res.status})`);
+        }
+      }
+      return data;
+    } catch (err) {
+      console.error("Network error:", path, err);
+      if (path === "/api/power" && body?.action === "estop") {
+        showEstopAlarm(`E-STOP network error (${err.message || err}) — HIT PHYSICAL AC CUTOFF IMMEDIATELY!`);
+      } else {
+        showToast("Backend unreachable — check server.py");
+      }
+      return { ok: false, error: String(err) };
     }
-    return data;
+  }
+
+  function fireEstop() {
+    $("helpModal").classList.remove("open");
+    document.activeElement?.blur?.();
+    return api("/api/power", { action: "estop" });
   }
 
   function showToast(msg) {
@@ -36,7 +68,11 @@
     span.style.color = "#ff8a88";
     span.textContent = `! ${msg}`;
     hud.appendChild(span);
-    setTimeout(() => span.remove(), 4000);
+    setTimeout(() => span.remove(), 4500);
+  }
+
+  function isLiveHardware() {
+    return Boolean(serverState && serverState.transport !== "sim");
   }
 
   // -------------------------------------------------------------------------
@@ -46,7 +82,7 @@
     return {
       v: 1,
       pose: serverState ? { ...serverState.pose } : { surge: 0, sway: 0, heave: 0, roll: 0, pitch: 0, yaw: 0 },
-      tuning: serverState ? { ...serverState.tuning } : { vel_limit: 50, accel: 50, gain: 50, response: 50, rpm_gain: 0, travel: 50 },
+      tuning: serverState ? { ...serverState.tuning } : { vel_limit: 40, accel: 40, gain: 50, response: 50, rpm_gain: 0, travel: 40 },
       tactile: serverState ? { ...serverState.tactile } : { rpm: 0, throttle: 0, bumps: [0, 0, 0, 0] },
     };
   }
@@ -62,29 +98,40 @@
     } catch (_) {}
   }
 
-  async function restoreState(snap) {
+  async function restoreState(snap, label = "preset") {
     if (!snap || snap.v !== 1) return;
-    if (snap.pose) await api("/api/pose", snap.pose);
+    if (isLiveHardware() && serverState?.armed) {
+      const ok = window.confirm(
+        `Apply ${label} to ARMED REAL HARDWARE?\n\n` +
+        `This updates pose and tuning (${snap.tuning ? `vel=${snap.tuning.vel_limit}%, travel=${snap.tuning.travel}%` : "unchanged"}).`
+      );
+      if (!ok) return;
+    }
     if (snap.tuning) await api("/api/tuning", snap.tuning);
     if (snap.tactile) await api("/api/tactile", snap.tactile);
+    if (snap.pose) await api("/api/pose", snap.pose);
   }
 
   // -------------------------------------------------------------------------
-  // Seam 2: Centralized Action Registry + Keyboard Shortcuts
+  // Seam 2: Centralized Action Registry + Bulletproof E-Stop Keyboard Handling
   // -------------------------------------------------------------------------
+  function isTextEntryElement(el) {
+    if (!el) return false;
+    if (el.tagName === "TEXTAREA") return true;
+    if (el.tagName === "INPUT") {
+      const t = (el.type || "text").toLowerCase();
+      return ["text", "search", "url", "email", "password"].includes(t);
+    }
+    return false;
+  }
+
   const ACTIONS = [
-    { id: "estop", label: "Software E-Stop (Disarm + 5x Stop)", keys: ["Space", "Escape"], globalInInput: true, run: () => {
-      if ($("helpModal").classList.contains("open")) {
-        $("helpModal").classList.remove("open");
-        return;
-      }
-      api("/api/power", { action: "estop" });
-    }},
+    { id: "estop", label: "Software E-Stop (Disarm + 5x Stop)", keys: ["Space", "Escape"], run: () => fireEstop() },
     { id: "park", label: "Smooth park platform (P2)", keys: ["p"], run: () => api("/api/power", { action: "park" }) },
-    { id: "zero", label: "Zero 6-DOF pose & stop waves", keys: ["z"], run: () => zeroPose() },
+    { id: "zero", label: "Zero 6-DOF pose & stop waves", keys: ["z"], run: () => zeroPose(true) },
     { id: "undo", label: "Undo last pose/tuning change", keys: ["Mod+z"], run: () => {
       const prev = undoStack.pop();
-      if (prev) restoreState(prev);
+      if (prev) restoreState(prev, "Undo snapshot");
     }},
     { id: "help", label: "Toggle keyboard shortcuts", keys: ["?"], run: () => $("helpModal").classList.toggle("open") },
     { id: "tab1", label: "Tab 1: Pose & Waves", keys: ["1"], run: () => switchTab("pose") },
@@ -101,23 +148,38 @@
     ).join("");
   }
 
+  // Capture phase so Space/Esc ALWAYS beat focused sliders, checkboxes, selects, or buttons!
   window.addEventListener("keydown", (e) => {
-    const inInput = ["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName || "");
+    const inText = isTextEntryElement(document.activeElement);
     const mod = e.metaKey || e.ctrlKey;
+
+    // 1. Space ALWAYS triggers E-STOP everywhere except actual text-typing fields
+    if (e.code === "Space" && !inText) {
+      e.preventDefault();
+      e.stopPropagation();
+      fireEstop();
+      return;
+    }
+
+    // 2. Escape ALWAYS triggers E-STOP if armed on real hardware; otherwise closes Help modal first
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      if ($("helpModal").classList.contains("open") && (!isLiveHardware() || !serverState?.armed)) {
+        $("helpModal").classList.remove("open");
+        return;
+      }
+      fireEstop();
+      return;
+    }
+
+    if (inText) return;
+    if (document.activeElement?.tagName === "INPUT" && document.activeElement.type === "number") return;
+
     for (const a of ACTIONS) {
-      if (inInput && !a.globalInInput) continue;
+      if (a.id === "estop") continue;
       for (const k of a.keys) {
         if (k === "Mod+z" && mod && e.key.toLowerCase() === "z") {
-          e.preventDefault();
-          a.run();
-          return;
-        }
-        if (k === "Space" && e.code === "Space" && !inInput) {
-          e.preventDefault();
-          a.run();
-          return;
-        }
-        if (k === "Escape" && e.key === "Escape") {
           e.preventDefault();
           a.run();
           return;
@@ -129,7 +191,15 @@
         }
       }
     }
-  });
+  }, true);
+
+  // Swallow Space keyup outside text inputs so releasing Space never activates a focused button
+  window.addEventListener("keyup", (e) => {
+    if (e.code === "Space" && !isTextEntryElement(document.activeElement)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
 
   // Pause wave generator if user switches away from browser tab
   document.addEventListener("visibilitychange", () => {
@@ -138,25 +208,94 @@
     }
   });
 
+  // Active 500ms client heartbeat (powers backend 2.5s dead-man watchdog)
+  setInterval(() => {
+    fetch("/api/heartbeat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Dragonfly-Token": CSRF_TOKEN },
+      body: "{}",
+    }).catch(() => {});
+  }, 500);
+
   // -------------------------------------------------------------------------
-  // Build Dynamic Control Grids
+  // Build Dynamic Control Grids (With Rich Firmware Tooltips & Inline Help)
   // -------------------------------------------------------------------------
   const POSE_DEFS = [
-    { key: "surge", label: "Surge (Fore/Aft)", min: -100, max: 100, unit: "mm" },
-    { key: "sway", label: "Sway (Left/Right)", min: -100, max: 100, unit: "mm" },
-    { key: "heave", label: "Heave (Up/Down)", min: -120, max: 120, unit: "mm" },
-    { key: "roll", label: "Roll", min: -14, max: 14, unit: "deg" },
-    { key: "pitch", label: "Pitch", min: -14, max: 14, unit: "deg" },
-    { key: "yaw", label: "Yaw", min: -16, max: 16, unit: "deg" },
+    { key: "surge", label: "Surge (Fore/Aft)", min: -100, max: 100, unit: "mm", help: "+Y forward toward power-socket arm" },
+    { key: "sway", label: "Sway (Left/Right)", min: -100, max: 100, unit: "mm", help: "+X right lateral shift" },
+    { key: "heave", label: "Heave (Up/Down)", min: -120, max: 120, unit: "mm", help: "+Z vertical lift across all 6 legs" },
+    { key: "roll", label: "Roll", min: -14, max: 14, unit: "deg", help: "+Roll dips right wing, lifts left wing" },
+    { key: "pitch", label: "Pitch", min: -14, max: 14, unit: "deg", help: "+Pitch lifts front nose (+Y), lowers rear tail" },
+    { key: "yaw", label: "Yaw", min: -16, max: 16, unit: "deg", help: "+Yaw twists platform CCW from above" },
   ];
 
   const TUNE_DEFS = [
-    { key: "vel_limit", label: "Vel Limit", min: 10, max: 100, unit: "%" },
-    { key: "accel", label: "Acceleration", min: 10, max: 100, unit: "%" },
-    { key: "gain", label: "Gain (Stiffness)", min: 10, max: 100, unit: "%" },
-    { key: "response", label: "Response", min: 10, max: 100, unit: "%" },
-    { key: "rpm_gain", label: "RPM Vib Gain", min: 0, max: 100, unit: "%" },
-    { key: "travel", label: "Travel Scale", min: 10, max: 100, unit: "%" },
+    {
+      key: "vel_limit",
+      label: "Vel Limit",
+      min: 10,
+      max: 100,
+      def: 40,
+      unit: "%",
+      help: "Top actuator speed (100% = 204,800 counts/s ≈ 750 mm/s)",
+      tip: "Firmware 0x0802060c: vel_limit = 3000/60 * 4096 * (val/100). At 40% = 300 mm/s; at 100% = 750 mm/s. Start at 40-50% until motion feels predictable.",
+      fmt: (v) => `${v}% (~${Math.round(v * 7.5)} mm/s)`,
+    },
+    {
+      key: "accel",
+      label: "Acceleration",
+      min: 10,
+      max: 100,
+      def: 40,
+      unit: "%",
+      help: "Direction-reversal ramp rate; lower = softer U-joint loads",
+      tip: "Controls trajectory acceleration limit inside ODrive. Lower values (30-50%) round off sharp reversals and protect the 15 mm ballscrews and U-joints.",
+      fmt: (v) => `${v}%`,
+    },
+    {
+      key: "gain",
+      label: "Gain (Stiffness)",
+      min: 10,
+      max: 100,
+      def: 50,
+      unit: "%",
+      help: "Position tracking stiffness; >80% can hum or oscillate",
+      tip: "ODrive position-loop pos_gain. Higher = tighter tracking to target; too high on an unloaded or lightly loaded rig causes audible buzzing or oscillation.",
+      fmt: (v) => `${v}%`,
+    },
+    {
+      key: "response",
+      label: "Response",
+      min: 10,
+      max: 100,
+      def: 50,
+      unit: "%",
+      help: "Torque / velocity-loop authority; keep ≤50% on first runs",
+      tip: "Scales ODrive velocity-loop vgain / current responsiveness. Lower values keep accidental contacts softer while preserving smooth tracking.",
+      fmt: (v) => `${v}%`,
+    },
+    {
+      key: "rpm_gain",
+      label: "RPM Vib Gain",
+      min: 0,
+      max: 100,
+      def: 0,
+      unit: "%",
+      help: "Engine vibration amplitude (val × 0.05); 0% = off",
+      tip: "Firmware 0x0802060c: rpm_gain = val * 0.05 (2.5 at 50%). Amplifies T 48 engine RPM vibration. Keep at 0% during geometry and motion testing.",
+      fmt: (v) => `${v}%`,
+    },
+    {
+      key: "travel",
+      label: "Travel Scale",
+      min: 10,
+      max: 100,
+      def: 40,
+      unit: "%",
+      help: "Hard stroke scalar on 140k counts (40% ≈ 205 mm, 100% ≈ 513 mm)",
+      tip: "Firmware 0x0802060c: travel = val * 0.01, multiplying trav_upper_lim (140,000 counts = 513 mm). Best primary safety limiter for first live lifts and tests!",
+      fmt: (v) => `${v}% (~${Math.round(v * 5.13)} mm)`,
+    },
   ];
 
   function buildControls() {
@@ -179,8 +318,8 @@
     $("poseSliders").innerHTML = POSE_DEFS.map((d) => `
       <div class="control-row">
         <div class="control-head">
-          <label for="pose_${d.key}">${d.label}</label>
-          <span class="readout" id="valPose_${d.key}">0 ${d.unit}</span>
+          <label for="pose_${d.key}">${d.label} <span class="tip-badge" title="${d.help}">?</span></label>
+          <span class="readout" id="valPose_${d.key}">0.0 ${d.unit}</span>
         </div>
         <input type="range" id="pose_${d.key}" min="${d.min}" max="${d.max}" step="0.5" value="0">
       </div>
@@ -217,14 +356,15 @@
       });
     }
 
-    // Tuning Sliders
+    // Tuning Sliders (with inline firmware help & hover tooltips)
     $("tuningSliders").innerHTML = TUNE_DEFS.map((d) => `
       <div class="control-row">
         <div class="control-head">
-          <label for="tune_${d.key}">${d.label}</label>
-          <span class="readout" id="valTune_${d.key}">50%</span>
+          <label for="tune_${d.key}">${d.label} <span class="tip-badge" title="${d.tip}">?</span></label>
+          <span class="readout" id="valTune_${d.key}">${d.fmt(d.def)}</span>
         </div>
-        <input type="range" id="tune_${d.key}" min="${d.min}" max="${d.max}" value="50">
+        <input type="range" id="tune_${d.key}" min="${d.min}" max="${d.max}" value="${d.def}">
+        <div class="control-help">${d.help}</div>
       </div>
     `).join("");
 
@@ -233,17 +373,20 @@
       el.addEventListener("pointerdown", () => pushUndo());
       el.addEventListener("change", () => {
         const val = parseInt(el.value, 10);
-        $(`valTune_${d.key}`).textContent = `${val}${d.unit}`;
+        $(`valTune_${d.key}`).textContent = d.fmt(val);
         api("/api/tuning", { [d.key]: val });
         autosave();
       });
       el.addEventListener("input", () => {
-        $(`valTune_${d.key}`).textContent = `${el.value}${d.unit}`;
+        $(`valTune_${d.key}`).textContent = d.fmt(parseInt(el.value, 10));
       });
     }
   }
 
-  function zeroPose() {
+  function zeroPose(fromHotkey = false) {
+    if (fromHotkey && isLiveHardware() && serverState?.armed && serverState?.power_state === "LIFTED") {
+      if (!window.confirm("Zero 6-DOF pose on ARMED & LIFTED hardware?")) return;
+    }
     pushUndo();
     api("/api/wave", { mode: "off" });
     api("/api/pose", { surge: 0, sway: 0, heave: 0, roll: 0, pitch: 0, yaw: 0 });
@@ -255,17 +398,91 @@
   }
 
   // -------------------------------------------------------------------------
+  // Resizable 3D Viewport (Vertical Height + Horizontal Split) + Persistence
+  // -------------------------------------------------------------------------
+  function applyLayoutVars(vpHeight, leftPct) {
+    const root = document.documentElement;
+    if (vpHeight) root.style.setProperty("--vp-height", `${Math.max(240, Math.min(780, Math.round(vpHeight)))}px`);
+    if (leftPct) {
+      const lp = Math.max(30, Math.min(74, leftPct));
+      root.style.setProperty("--left-fr", `${lp}fr`);
+      root.style.setProperty("--right-fr", `${100 - lp}fr`);
+    }
+    if (serverState) drawHexapod(serverState);
+  }
+
+  function saveLayout(vpHeight, leftPct) {
+    try {
+      const cur = JSON.parse(localStorage.getItem(LAYOUT_KEY) || "{}");
+      if (vpHeight !== undefined) cur.vpHeight = vpHeight;
+      if (leftPct !== undefined) cur.leftPct = leftPct;
+      localStorage.setItem(LAYOUT_KEY, JSON.stringify(cur));
+    } catch (_) {}
+  }
+
+  function initResizers() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(LAYOUT_KEY) || "{}");
+      applyLayoutVars(saved.vpHeight, saved.leftPct);
+    } catch (_) {}
+
+    // Vertical height resize below 3D viewport
+    const vHandle = $("vResizeHandle");
+    let vDrag = false, vStartY = 0, vStartH = 410;
+    vHandle.addEventListener("pointerdown", (e) => {
+      vDrag = true;
+      vStartY = e.clientY;
+      vStartH = $("viewportWrap").getBoundingClientRect().height;
+      vHandle.classList.add("dragging");
+      vHandle.setPointerCapture(e.pointerId);
+    });
+    vHandle.addEventListener("pointermove", (e) => {
+      if (!vDrag) return;
+      const nextH = Math.max(240, Math.min(780, vStartH + (e.clientY - vStartY)));
+      applyLayoutVars(nextH, undefined);
+      saveLayout(nextH, undefined);
+    });
+    vHandle.addEventListener("pointerup", () => { vDrag = false; vHandle.classList.remove("dragging"); });
+    vHandle.addEventListener("dblclick", () => { applyLayoutVars(410, undefined); saveLayout(410, undefined); });
+
+    // Horizontal column split between 3D panel and right controls
+    const hHandle = $("hSplitHandle");
+    let hDrag = false;
+    hHandle.addEventListener("pointerdown", (e) => {
+      hDrag = true;
+      hHandle.classList.add("dragging");
+      hHandle.setPointerCapture(e.pointerId);
+    });
+    hHandle.addEventListener("pointermove", (e) => {
+      if (!hDrag) return;
+      const rect = $("mainLayout").getBoundingClientRect();
+      const pct = ((e.clientX - rect.left) / Math.max(400, rect.width)) * 100;
+      const clamped = Math.max(30, Math.min(74, pct));
+      applyLayoutVars(undefined, clamped);
+      saveLayout(undefined, clamped);
+    });
+    hHandle.addEventListener("pointerup", () => { hDrag = false; hHandle.classList.remove("dragging"); });
+    hHandle.addEventListener("dblclick", () => { applyLayoutVars(undefined, 52); saveLayout(undefined, 52); });
+
+    // Redraw crisply whenever the 3D viewport changes size
+    if (window.ResizeObserver) {
+      new ResizeObserver(() => {
+        if (serverState) drawHexapod(serverState);
+      }).observe($("viewportWrap"));
+    }
+  }
+
+  // -------------------------------------------------------------------------
   // 3D Stewart Platform Renderer (Zero-Dependency Canvas Projection)
   // -------------------------------------------------------------------------
   function project3D(pt, w, h) {
     const [x, y, z] = pt;
-    const zShift = z - 430; // center vertically around mid-height of rig
+    const zShift = z - 430;
     const cy = Math.cos(camYaw), sy = Math.sin(camYaw);
     const cp = Math.cos(camPitch), sp = Math.sin(camPitch);
 
     const x1 = x * cy - y * sy;
     const y1 = x * sy + y * cy;
-    // Positive camPitch orbits camera above the rig looking downward
     const y2 = y1 * cp + zShift * sp;
     const z2 = -y1 * sp + zShift * cp;
 
@@ -281,6 +498,7 @@
     const ctx = canvas.getContext("2d");
     const dpr = window.devicePixelRatio || 1;
     const rect = canvas.getBoundingClientRect();
+    if (rect.width < 10 || rect.height < 10) return;
     if (canvas.width !== Math.round(rect.width * dpr) || canvas.height !== Math.round(rect.height * dpr)) {
       canvas.width = Math.round(rect.width * dpr);
       canvas.height = Math.round(rect.height * dpr);
@@ -307,7 +525,7 @@
     const plat = state.ik.plat_world;
     const center = project3D([0, 0, 0], w, h);
 
-    // Draw Y-frame base arms (3 arms from center to paired anchors)
+    // Y-frame base arms
     const armMids = [
       [(base[0][0] + base[1][0]) / 2, (base[0][1] + base[1][1]) / 2, 0],
       [(base[2][0] + base[3][0]) / 2, (base[2][1] + base[3][1]) / 2, 0],
@@ -321,7 +539,7 @@
       ctx.beginPath(); ctx.moveTo(center[0], center[1]); ctx.lineTo(mp[0], mp[1]); ctx.stroke();
     }
 
-    // Central triangle hub aligned to Base.png arms (+90 deg Front/Power Socket, -30 deg RR, -150 deg RL)
+    // Central triangle hub aligned to Base.png (+90 Front, -30 RR, -150 RL)
     const hubPts = [
       project3D([0, 175, 18], w, h),
       project3D([152, -88, 18], w, h),
@@ -347,7 +565,6 @@
     }).sort((a, b) => b.depth - a.depth);
 
     for (const s of segs) {
-      // Lower shroud tube (60% of length)
       const mx = s.bp[0] + (s.pp[0] - s.bp[0]) * 0.58;
       const my = s.bp[1] + (s.pp[1] - s.bp[1]) * 0.58;
       ctx.strokeStyle = "#1e232c";
@@ -355,12 +572,10 @@
       ctx.lineCap = "round";
       ctx.beginPath(); ctx.moveTo(s.bp[0], s.bp[1]); ctx.lineTo(mx, my); ctx.stroke();
 
-      // Inner chrome ballscrew rod
       ctx.strokeStyle = "#cfd6e4";
       ctx.lineWidth = 3.2;
       ctx.beginPath(); ctx.moveTo(mx, my); ctx.lineTo(s.pp[0], s.pp[1]); ctx.stroke();
 
-      // Board-color collar & red CNC U-joint dots
       ctx.strokeStyle = BOARD_COLORS[s.i];
       ctx.lineWidth = 4;
       ctx.beginPath(); ctx.moveTo(mx - (s.pp[0] - s.bp[0]) * 0.06, my - (s.pp[1] - s.bp[1]) * 0.06); ctx.lineTo(mx, my); ctx.stroke();
@@ -369,7 +584,6 @@
       ctx.beginPath(); ctx.arc(s.bp[0], s.bp[1], 4.2, 0, Math.PI * 2); ctx.fill();
       ctx.beginPath(); ctx.arc(s.pp[0], s.pp[1], 4.2, 0, Math.PI * 2); ctx.fill();
 
-      // Axis number tag
       ctx.fillStyle = BOARD_COLORS[s.i];
       ctx.font = "bold 11px ui-monospace, Menlo, monospace";
       ctx.fillText(`A${s.i + 1}`, s.bp[0] + 7, s.bp[1] + 4);
@@ -378,7 +592,7 @@
     // Upper platform polygon
     const pProj = plat.map((p) => project3D(p, w, h));
     ctx.fillStyle = state.power_state === "ESTOPPED"
-      ? "rgba(229, 57, 53, 0.2)"
+      ? "rgba(229, 57, 53, 0.22)"
       : "rgba(32, 38, 49, 0.78)";
     ctx.strokeStyle = state.power_state === "LIFTED" ? "#e5e7eb" : "#5a6478";
     ctx.lineWidth = 2;
@@ -388,7 +602,7 @@
     ctx.fill();
     ctx.stroke();
 
-    // Forward nose indicator (+Y = Forward / Dash / Power Socket arm, per Base.png & Platform.png)
+    // Forward nose indicator (+Y = Forward / Dash / Power Socket arm)
     const noseZ = plat.reduce((acc, p) => acc + p[2], 0) / 6;
     const noseA = project3D([0, 0, noseZ], w, h);
     const noseB = project3D([0, 280, noseZ], w, h);
@@ -462,15 +676,26 @@
 
     const pPow = $("pillPower");
     pPow.className = "pill " + (s.power_state === "LIFTED" ? "ok" : s.power_state === "ESTOPPED" ? "danger" : "warn");
-    const powLabel = {
-      LIFTED: "RIG: LIFTED (P3)",
-      PARKED: "RIG: PARKED (P2)",
-      PAUSED: "RIG: PAUSED (P1)",
-      ESTOPPED: "RIG: E-STOPPED",
-    }[s.power_state] || `RIG: ${s.power_state}`;
+    const powLabel = s.power_state === "LIFTING"
+      ? `RIG: LIFTING (${s.lift_remaining_s.toFixed(1)}s)`
+      : ({
+          LIFTED: "RIG: LIFTED (P3)",
+          PARKED: "RIG: PARKED (P2)",
+          PAUSED: "RIG: FROZEN",
+          ESTOPPED: "RIG: E-STOPPED",
+        }[s.power_state] || `RIG: ${s.power_state}`);
     $("pillPowerText").textContent = powLabel;
 
-    // Lock single-axis bench controls on real hardware unless Detached Bench Mode is enabled
+    // Resume only valid from PAUSED
+    $("btnResume").disabled = s.power_state !== "PAUSED";
+
+    // Warnings bar (macOS broadcast routing, T1001 config mismatches)
+    const allWarns = [...(s.warnings || []), ...(s.last_parsed?.config_dump?.warnings || [])];
+    const wb = $("warningsBar");
+    wb.classList.toggle("active", allWarns.length > 0);
+    if (allWarns.length) wb.textContent = "⚠ " + allWarns.join("  |  ");
+
+    // Lock single-axis / bench controls on real hardware unless Detached Bench Mode is enabled
     const hwLocked = s.transport !== "sim" && !s.detached_bench_mode;
     $("chkBenchMode").checked = Boolean(s.detached_bench_mode);
     $("axisSliders").classList.toggle("bench-locked", hwLocked);
@@ -480,17 +705,52 @@
     }
     const sweepBtn = document.querySelector('.wave-btn[data-wave="axis_sweep"]');
     if (sweepBtn) sweepBtn.disabled = hwLocked;
-    $("btnSendX").disabled = hwLocked;
+    $("btnSendX").disabled = hwLocked || s.transport === "udp";
 
-    // Sync stream, proxy forward, slew limit
+    // Sync stream, proxy, transport, wave, tactile, and slew controls when not being edited
     $("chkStream").checked = Boolean(s.streaming);
     $("chkPxForward").checked = Boolean(s.proxy?.forward);
+    if (!initialSynced || document.activeElement !== $("trMode")) $("trMode").value = s.transport;
+    if (!initialSynced || document.activeElement !== $("trUdpIp")) $("trUdpIp").value = s.udp_target_ip;
+    if (document.activeElement !== $("pxPort")) $("pxPort").value = s.proxy.listen_port;
+    if (document.activeElement !== $("pxScale")) {
+      const ps = Math.round(s.proxy.scale * 100);
+      $("pxScale").value = ps;
+      $("valPxScale").textContent = `${ps}%`;
+    }
+    if (document.activeElement !== $("waveAmp")) {
+      const wa = Math.round(s.wave.amplitude * 100);
+      $("waveAmp").value = wa;
+      $("valWaveAmp").textContent = `${wa}%`;
+    }
+    if (document.activeElement !== $("waveFreq")) {
+      const wf = Math.round(s.wave.freq_hz * 100);
+      $("waveFreq").value = wf;
+      $("valWaveFreq").textContent = `${(wf / 100).toFixed(2)} Hz`;
+    }
+    if (document.activeElement !== $("tacRpm")) {
+      $("tacRpm").value = s.tactile.rpm;
+      $("valTacRpm").textContent = `${s.tactile.rpm} RPM`;
+    }
+    if (document.activeElement !== $("tacThrottle")) {
+      const tt = Math.round(s.tactile.throttle * 100);
+      $("tacThrottle").value = tt;
+      $("valTacThrottle").textContent = `${tt}%`;
+    }
+    for (let i = 0; i < 4; i++) {
+      const bel = $(`bump${i}`);
+      if (bel && document.activeElement !== bel) {
+        bel.value = Math.round(s.tactile.bumps[i] * 10);
+        $(`valBump${i}`).textContent = Number(s.tactile.bumps[i]).toFixed(1);
+      }
+    }
     if (s.max_slew_u16_per_sec && document.activeElement !== $("slewLimit")) {
       const sv = Math.round(s.max_slew_u16_per_sec);
       $("slewLimit").value = sv;
       const mms = Math.round((sv / 65535) * 512.7);
       $("valSlewLimit").textContent = `${sv.toLocaleString()} u16/s (~${mms} mm/s)`;
     }
+    initialSynced = true;
 
     // 3D viewport + HUD
     drawHexapod(s);
@@ -513,7 +773,7 @@
       }
     }
 
-    // Pose sliders (sync if driven by wave/proxy/zero)
+    // Pose sliders
     for (const d of POSE_DEFS) {
       const el = $(`pose_${d.key}`);
       if (document.activeElement !== el) {
@@ -532,7 +792,7 @@
       const el = $(`tune_${d.key}`);
       if (document.activeElement !== el) {
         el.value = s.tuning[d.key];
-        $(`valTune_${d.key}`).textContent = `${s.tuning[d.key]}${d.unit}`;
+        $(`valTune_${d.key}`).textContent = d.fmt(s.tuning[d.key]);
       }
     }
 
@@ -571,7 +831,7 @@
         items.push(["OV Trip", `${cfg.ov_trip_v} V`]);
         items.push(["Startup", `idx=${cfg.startup_idx} cl=${cfg.startup_cl}`]);
       }
-      $("decodedCfg").innerHTML = items.map(([k, v]) => `<div class="kv"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
+      $("decodedCfg").innerHTML = items.map(([k, v]) => `<div class="kv"><div class="k">${k}</div><div class="v">${escapeHtml(v)}</div></div>`).join("");
     }
 
     // Wire log
@@ -595,20 +855,21 @@
     const hw = await api("/api/discover");
     const cdcSel = $("trCdcPort");
     cdcSel.innerHTML = `<option value="">Auto-detect /dev/cu.usbmodem*</option>` +
-      (hw.cdc_ports || []).map((p) => `<option value="${p}">${p}</option>`).join("");
+      (hw.cdc_ports || []).map((p) => `<option value="${escapeHtml(p)}">${escapeHtml(p)}</option>`).join("");
     const bindSel = $("trUdpBind");
-    bindSel.innerHTML = `<option value="0.0.0.0">0.0.0.0 (All interfaces)</option>` +
-      (hw.interfaces || []).map((i) => `<option value="${i.ip}">${i.iface} (${i.ip})</option>`).join("");
+    bindSel.innerHTML = `<option value="0.0.0.0">0.0.0.0 (All interfaces — Wi-Fi risk on macOS)</option>` +
+      (hw.interfaces || []).map((i) => `<option value="${escapeHtml(i.ip)}">${escapeHtml(i.iface)} (${escapeHtml(i.ip)})</option>`).join("");
+    if (serverState?.udp_bind_ip) bindSel.value = serverState.udp_bind_ip;
   }
 
   function wireEvents() {
-    // Tabs
+    $("btnDismissAlarm").addEventListener("click", () => $("estopFailBanner").classList.remove("active"));
+
     $("tabBar").addEventListener("click", (e) => {
       const btn = e.target.closest(".tab");
       if (btn) switchTab(btn.dataset.tab);
     });
 
-    // Click transport pill to jump straight to Transport & FlyPT tab
     $("pillTransport").addEventListener("click", () => switchTab("transport"));
 
     // Master Hardware ARM / DISARM toggle
@@ -633,7 +894,7 @@
     // Detached Bench Mode unlock toggle
     $("chkBenchMode").addEventListener("change", (e) => {
       const wantOn = e.target.checked;
-      if (wantOn && serverState && serverState.transport !== "sim") {
+      if (wantOn && isLiveHardware()) {
         const ok = window.confirm(
           "Enable Detached Bench Mode on REAL HARDWARE?\n\n" +
           "Single-axis commands can RACK or BEND an assembled hexapod.\n" +
@@ -659,7 +920,7 @@
 
     // Topbar Power
     $("btnLift").addEventListener("click", () => {
-      if (serverState && serverState.transport !== "sim") {
+      if (isLiveHardware()) {
         if (!serverState.armed) {
           showToast("Blocked P3 Lift: Hardware is DISARMED. Click DISARMED pill to arm first.");
           return;
@@ -669,7 +930,8 @@
           "Confirm:\n" +
           "• All 6 actuators are mechanically attached (including Axis 6!)\n" +
           "• Area around the platform is clear\n" +
-          "• Physical AC E-stop / breaker is within reach"
+          "• Physical AC E-stop / breaker is within reach\n\n" +
+          "(A 6-second homing lockout will run before live motion unlocks.)"
         );
         if (!ok) return;
       }
@@ -677,10 +939,18 @@
     });
     $("btnPark").addEventListener("click", () => api("/api/power", { action: "park" }));
     $("btnPause").addEventListener("click", () => api("/api/power", { action: "pause" }));
-    $("btnResume").addEventListener("click", () => api("/api/power", { action: "resume" }));
-    $("btnEstop").addEventListener("click", () => api("/api/power", { action: "estop" }));
-    $("btnZeroPose").addEventListener("click", () => zeroPose());
-    $("btnResetCam").addEventListener("click", () => { camYaw = 0.58; camPitch = 0.36; camZoom = 1.0; if (serverState) drawHexapod(serverState); });
+    $("btnResume").addEventListener("click", () => {
+      if (isLiveHardware() && !window.confirm("Resume live motion on REAL HARDWARE from frozen setpoint?")) return;
+      api("/api/power", { action: "resume" });
+    });
+    $("btnEstop").addEventListener("click", () => fireEstop());
+    $("btnZeroPose").addEventListener("click", () => zeroPose(false));
+    $("btnResetCam").addEventListener("click", () => {
+      camYaw = 0.58; camPitch = 0.36; camZoom = 1.0;
+      applyLayoutVars(410, 52);
+      saveLayout(410, 52);
+      if (serverState) drawHexapod(serverState);
+    });
 
     // Modal
     $("btnHelp").addEventListener("click", () => $("helpModal").classList.add("open"));
@@ -715,7 +985,7 @@
           if (serverState?.transport === "sim") {
             await api("/api/power", { action: "lift" });
           } else {
-            showToast("Rig is not lifted — ARM hardware and click P3 Lift first before starting a wave.");
+            showToast("Rig must be LIFTED (P3 complete) before starting a wave.");
             return;
           }
         }
@@ -742,6 +1012,14 @@
       api("/api/tuning", { vel_limit: 40, accel: 40, gain: 50, response: 50, rpm_gain: 0, travel: 40 });
     });
     $("btnTuneFull").addEventListener("click", () => {
+      if (isLiveHardware()) {
+        const ok = window.confirm(
+          "Set Insecta tuning to 100% FULL SPEED & TRAVEL?\n\n" +
+          "Vel Limit = 750 mm/s, Accel = 100%, Gain = 100%, Travel = 100% (513 mm).\n" +
+          "Only use this on a fully tested, bolted, clear rig!"
+        );
+        if (!ok) return;
+      }
       pushUndo();
       api("/api/tuning", { vel_limit: 100, accel: 100, gain: 100, response: 100, rpm_gain: 50, travel: 100 });
     });
@@ -761,24 +1039,42 @@
       $(`bump${i}`).addEventListener("change", pushTac);
     }
 
-    // Direct x move
-    $("btnSendX").addEventListener("click", () => api("/api/test_move", {
-      motor: parseInt($("xMotor").value, 10),
-      pos: parseFloat($("xPos").value),
-      speed: parseFloat($("xSpeed").value),
-    }));
+    // Direct x move (requires confirmation on real hardware)
+    $("btnSendX").addEventListener("click", () => {
+      const m = parseInt($("xMotor").value, 10);
+      const pos = parseFloat($("xPos").value);
+      const speed = parseFloat($("xSpeed").value);
+      if (isLiveHardware()) {
+        const ok = window.confirm(`Send single-motor bench move?\n\nx ${m} ${pos} ${speed}\n\nConfirm this actuator is MECHANICALLY DETACHED!`);
+        if (!ok) return;
+      }
+      api("/api/test_move", { motor: m, pos, speed });
+    });
 
-    // Calibration & Spin monitor
+    // Calibration & Spin monitor (auto-uncheck safety checkbox whenever board/axis changes!)
+    $("calBoard").addEventListener("change", () => { $("chkCalSafe").checked = false; });
+    $("calAxis").addEventListener("change", () => { $("chkCalSafe").checked = false; });
     $("btnSpinStart").addEventListener("click", () => api("/api/calibration/spin", {
       enabled: true, board: $("calBoard").value, axis: $("calAxis").value,
     }));
     $("btnSpinStop").addEventListener("click", () => api("/api/calibration/spin", { enabled: false }));
-    $("btnRunCal").addEventListener("click", () => api("/api/calibration/run", {
-      board: $("calBoard").value,
-      axis: $("calAxis").value,
-      enable_startup: $("chkCalStartup").checked,
-      confirmed_safe: $("chkCalSafe").checked,
-    }));
+    $("btnRunCal").addEventListener("click", () => {
+      const board = $("calBoard").value;
+      const axis = $("calAxis").value;
+      const ok = window.confirm(
+        `RUN LIVE 36A MOTOR CALIBRATION on Board ${board} ${axis} over Fibre USB?\n\n` +
+        "This PHYSICALLY SPINS THE MOTOR SHAFT even in Simulation mode!\n" +
+        "Confirm the actuator is detached, horizontal, extended >= 10 cm, and clear."
+      );
+      if (!ok) return;
+      api("/api/calibration/run", {
+        board,
+        axis,
+        enable_startup: $("chkCalStartup").checked,
+        confirmed_safe: $("chkCalSafe").checked,
+      });
+      $("chkCalSafe").checked = false;
+    });
 
     // Transport & FlyPT proxy
     $("btnApplyTransport").addEventListener("click", () => api("/api/transport", {
@@ -809,10 +1105,11 @@
     $("btnImport").addEventListener("click", () => $("fileImport").click());
     $("fileImport").addEventListener("change", async (e) => {
       const f = e.target.files?.[0];
+      e.target.value = "";
       if (!f) return;
       try {
-        await restoreState(JSON.parse(await f.text()));
-      } catch (err) {
+        await restoreState(JSON.parse(await f.text()), "imported JSON preset");
+      } catch (_) {
         showToast("Invalid JSON preset");
       }
     });
@@ -852,6 +1149,7 @@
   }
 
   buildControls();
+  initResizers();
   renderShortcutsModal();
   wireEvents();
   refreshHardware();

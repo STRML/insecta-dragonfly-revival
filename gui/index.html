@@ -7,6 +7,15 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+  <!-- Full-Screen Software E-Stop Failure Alarm -->
+  <div id="estopFailBanner" class="estop-fail-banner" role="alert">
+    <div class="estop-fail-inner">
+      <h2>SOFTWARE E-STOP FAILED TO TRANSMIT</h2>
+      <p id="estopFailMsg">Cannot reach backend or hardware transport. HIT THE PHYSICAL AC MAINS CUTOFF IMMEDIATELY!</p>
+      <button class="btn" id="btnDismissAlarm">Acknowledge</button>
+    </div>
+  </div>
+
   <header class="topbar">
     <div class="brand">
       <div class="brand-mark">DF</div>
@@ -17,52 +26,58 @@
     </div>
 
     <div class="status-pills">
-      <div id="pillConn" class="pill" title="Browser connection to local Python backend"><span class="dot"></span><span id="pillConnText">UI...</span></div>
+      <div id="pillConn" class="pill" title="Browser connection &amp; 500ms dead-man heartbeat to local Python backend"><span class="dot"></span><span id="pillConnText">UI...</span></div>
       <button id="pillTransport" class="pill pill-btn" title="Click to switch output transport (Sim / Ethernet UDP / USB CDC)"><span class="dot"></span><span id="pillTransportText">OUT: SIM (NO RIG)</span></button>
-      <button id="btnArm" class="pill pill-btn" title="Master Hardware Output Interlock — required before commanding motion on UDP/USB"><span class="dot"></span><span id="btnArmText">SAFE (SIM)</span></button>
-      <div id="pillPower" class="pill warn" title="Rig motion state (P3 Lift / P2 Park / P1 Pause)"><span class="dot"></span><span id="pillPowerText">RIG: PARKED</span></div>
+      <button id="btnArm" class="pill pill-btn" title="Master Hardware Output Interlock — must be ARMED before commanding motion on UDP/USB"><span class="dot"></span><span id="btnArmText">SAFE (SIM)</span></button>
+      <div id="pillPower" class="pill warn" title="Rig motion state (P3 Lift / P2 Park / P1 Pause / E-STOP)"><span class="dot"></span><span id="pillPowerText">RIG: PARKED</span></div>
     </div>
 
     <div class="power-controls">
-      <button class="btn btn-lift" id="btnLift" title="Send P3 (Lift to center — requires ARM + confirmation on real hardware)">P3 Lift</button>
-      <button class="btn btn-park" id="btnPark" title="Send P2 (Smooth retract to park)">P2 Park <span class="kbd">P</span></button>
-      <button class="btn" id="btnPause" title="Send P1 (Freeze motion)">P1 Freeze</button>
-      <button class="btn" id="btnResume" title="Send P0 (Resume motion)">P0</button>
-      <button class="btn btn-estop" id="btnEstop" title="Software E-Stop: disarm, stop waves, send 5x stop frames (Space / Esc) — NOT a hardware AC mains cutoff">E-STOP <span class="kbd">Space</span></button>
+      <button class="btn btn-lift" id="btnLift" title="Send P3 (Lift to center — requires ARM + confirmation on real hardware; 6s homing lockout)">P3 Lift</button>
+      <button class="btn btn-park" id="btnPark" title="Send P2 (Smooth retract to bottom park)">P2 Park <span class="kbd">P</span></button>
+      <button class="btn" id="btnPause" title="Freeze motion stream at current setpoint (P 1 on USB CDC; holds output on UDP)">Freeze</button>
+      <button class="btn" id="btnResume" title="Resume motion from PAUSED state only (requires confirmation on hardware)" disabled>Resume</button>
+      <span class="estop-spacer"></span>
+      <button class="btn btn-estop" id="btnEstop" title="Software E-Stop: disarm, kill cal/waves, send 5x stop frames (Space / Esc) — NOT a hardware AC mains cutoff">E-STOP <span class="kbd">Space</span></button>
       <button class="btn btn-sm" id="btnHelp" title="Keyboard shortcuts">?</button>
     </div>
   </header>
 
-  <main class="layout">
-    <!-- Left Column: Live 3D Stewart Platform + 6-Axis Bars -->
-    <section class="panel">
+  <div id="warningsBar" class="warnings-bar"></div>
+
+  <main class="layout" id="mainLayout">
+    <!-- Left Column: Live Resizable 3D Stewart Platform + 6-Axis Bars -->
+    <section class="panel" id="leftPanel">
       <div class="panel-head">
         <h2>3D Stewart Platform Telemetry</h2>
         <div class="row-inline">
-          <button class="btn btn-sm" id="btnResetCam">Reset View</button>
-          <button class="btn btn-sm" id="btnZeroPose">Zero Pose <span class="kbd">Z</span></button>
+          <button class="btn btn-sm" id="btnResetCam" title="Reset 3D camera orbit, zoom, and viewport size">Reset View</button>
+          <button class="btn btn-sm" id="btnZeroPose" title="Zero 6-DOF pose and stop test waves">Zero Pose <span class="kbd">Z</span></button>
         </div>
       </div>
 
-      <div class="viewport-wrap">
-        <canvas id="hexCanvas" width="840" height="390"></canvas>
+      <div class="viewport-wrap" id="viewportWrap">
+        <canvas id="hexCanvas"></canvas>
         <div class="viewport-hud" id="hudText">
-          <span>Drag to orbit &middot; Wheel to zoom</span>
+          <span>Drag to orbit &middot; Wheel to zoom &middot; Drag bottom or side handle to resize</span>
           <span id="hudPose">Surge 0 · Sway 0 · Heave 0 mm | Roll 0 · Pitch 0 · Yaw 0 deg</span>
         </div>
-        <div id="clampBanner" class="clamp-banner">STROKE CLAMPED</div>
+        <div id="clampBanner" class="clamp-banner">ENVELOPE CLAMPED (U-JOINT / STROKE)</div>
         <div class="viewport-legend">
           <span><i class="swatch" style="background:var(--b12)"></i>Bd 1-2 (ID 120)</span>
           <span><i class="swatch" style="background:var(--b34)"></i>Bd 3-4 (ID 121)</span>
           <span><i class="swatch" style="background:var(--b56)"></i>Bd 5-6 (ID 122)</span>
         </div>
       </div>
+      <div class="v-resize-handle" id="vResizeHandle" title="Drag up/down to resize 3D viewport height (double-click to reset)"><span></span></div>
 
       <div class="axes-grid" id="axesGrid"></div>
     </section>
 
+    <div class="h-split-handle" id="hSplitHandle" title="Drag left/right to resize 3D panel width (double-click to reset)"><span></span></div>
+
     <!-- Right Column: Tabbed Control & Calibration Console -->
-    <section class="panel">
+    <section class="panel" id="rightPanel">
       <nav class="tabs" id="tabBar">
         <button class="tab active" data-tab="pose">1. Pose &amp; Waves</button>
         <button class="tab" data-tab="tuning">2. Insecta Tuning</button>
@@ -74,22 +89,22 @@
       <!-- TAB 1: POSE & WAVES -->
       <div class="tab-pane active" id="tab-pose">
         <div class="row-inline" style="justify-content:space-between; margin-bottom:10px;">
-          <div class="section-label" style="margin:0;">6-DOF Platform Pose (Inverse Kinematics)</div>
-          <label class="row-inline" style="font-size:12px; cursor:pointer;">
+          <div class="section-label" style="margin:0;">6-DOF Platform Pose (Rigid-Body IK &middot; Base.png / Platform.png)</div>
+          <label class="row-inline" style="font-size:12px; cursor:pointer;" title="Continuously stream A-frames at 20 Hz while lifted">
             <input type="checkbox" id="chkStream"> Stream <span id="lblHz">20</span> Hz
           </label>
         </div>
 
         <div class="slider-grid" id="poseSliders"></div>
 
-        <div class="section-label">Test Wave Generator (Auto-Stops on E-Stop or Tab Hide)</div>
+        <div class="section-label">Test Wave Generator (1.5s Soft-Start &middot; Auto-Stops on E-Stop or Tab Hide)</div>
         <div class="row-inline" style="margin-bottom:10px;">
           <button class="btn btn-sm wave-btn" data-wave="off">Off</button>
           <button class="btn btn-sm wave-btn" data-wave="heave_sine">Heave Sine</button>
           <button class="btn btn-sm wave-btn" data-wave="roll_rock">Roll Rock</button>
           <button class="btn btn-sm wave-btn" data-wave="pitch_nod">Pitch Nod</button>
           <button class="btn btn-sm wave-btn" data-wave="circle_orbit">Circle Orbit</button>
-          <button class="btn btn-sm wave-btn" data-wave="axis_sweep">Axis 1-6 Sweep</button>
+          <button class="btn btn-sm wave-btn" data-wave="axis_sweep" title="Requires Detached Bench Mode on real hardware">Axis 1-6 Sweep</button>
         </div>
         <div class="slider-grid">
           <div class="control-row">
@@ -106,7 +121,7 @@
         <div class="safety-box" id="benchBox" style="margin:6px 0 8px;">
           <label>
             <input type="checkbox" id="chkBenchMode">
-            <span><strong>Detached Bench Mode:</strong> Unlock single-axis sliders, Axis 1–6 Sweep, and <code>x</code> moves on real hardware. <strong>Never enable on an assembled hexapod</strong> — moving one leg alone can rack or bend U-joints.</span>
+            <span><strong>Detached Bench Mode:</strong> Unlock single-axis sliders, Axis 1–6 Sweep, <code>x</code> moves, raw console writes, and Fibre calibration on real hardware. <strong>Never enable on an assembled hexapod</strong> — moving one leg alone can rack or bend U-joints.</span>
           </label>
         </div>
         <div class="slider-grid" id="axisSliders"></div>
@@ -114,58 +129,92 @@
 
       <!-- TAB 2: INSECTA TUNING & TACTILE -->
       <div class="tab-pane" id="tab-tuning">
+        <div class="info-box">
+          <strong>How Insecta 0.4.8-dev Tuning Works:</strong> On <strong>Ethernet UDP</strong>, these 6 gains ride inside every <code>A</code> motion frame (and take effect immediately when lifted). On <strong>USB CDC</strong>, they transmit via <code>G 0 ...</code>. Always start at <strong>40% Safe Starter</strong> and raise one slider at a time — never jump straight to 100% on a newly rebuilt rig. Hover any <span class="tip-badge">?</span> for exact firmware math.
+        </div>
+
         <div class="row-inline" style="justify-content:space-between; margin-bottom:8px;">
-          <div class="section-label" style="margin:0;">Live G-Frame Gains (Firmware 0x0802060c)</div>
+          <div class="section-label" style="margin:0;">Live G-Frame Gains (Firmware <code>0x0802060c</code>)</div>
           <div class="row-inline">
-            <button class="btn btn-sm" id="btnTuneSafe">40% Safe Starter</button>
-            <button class="btn btn-sm" id="btnTuneFull">100% Full</button>
+            <button class="btn btn-sm btn-lift" id="btnTuneSafe" title="Safe starting profile: 40% speed/accel/travel, 50% gain/response, 0% RPM vib">40% Safe Starter</button>
+            <button class="btn btn-sm btn-warn-outline" id="btnTuneFull" title="WARNING: Full 750 mm/s speed, 100% accel, 100% travel (513 mm) — requires confirmation on hardware">100% Full</button>
           </div>
         </div>
         <div class="slider-grid" id="tuningSliders"></div>
 
-        <div class="section-label">Engine Tactile (T 48 RPM &middot; E2 Throttle &middot; T 100 4-Corner Bumps)</div>
+        <div class="section-label">Engine Tactile &amp; Suspension Bumps (<code>T 48</code> &middot; <code>E2</code> &middot; <code>T 100</code>)</div>
         <div class="slider-grid">
           <div class="control-row">
-            <div class="control-head"><label for="tacRpm">Engine RPM (T 48)</label><span class="readout" id="valTacRpm">0 RPM</span></div>
+            <div class="control-head">
+              <label for="tacRpm">Engine RPM (<code>T 48</code>) <span class="tip-badge" title="Firmware 0x08020880: sets sim_rpm vibration oscillator. Active ONLY between 500 and 18,000 RPM (below 500 turns it off). Requires RPM Vib Gain > 0%.">?</span></label>
+              <span class="readout" id="valTacRpm">0 RPM</span>
+            </div>
             <input type="range" id="tacRpm" min="0" max="12000" step="100" value="0">
+            <div class="control-help">Active 500–18,000 RPM; needs RPM Vib Gain &gt; 0%</div>
           </div>
           <div class="control-row">
-            <div class="control-head"><label for="tacThrottle">Throttle (E2)</label><span class="readout" id="valTacThrottle">0%</span></div>
+            <div class="control-head">
+              <label for="tacThrottle">Throttle (<code>E2</code>) <span class="tip-badge" title="Firmware 0x08020934: E2 expects 0.0–1.0 and computes throttle = val*20 + 5 on both axes, scaling RPM vibration strength under acceleration.">?</span></label>
+              <span class="readout" id="valTacThrottle">0%</span>
+            </div>
             <input type="range" id="tacThrottle" min="0" max="100" value="0">
+            <div class="control-help">Modulates RPM vibration intensity (0.0–1.0)</div>
           </div>
           <div class="control-row">
-            <div class="control-head"><label for="bump0">Bump FL (T 100 #1)</label><span class="readout" id="valBump0">0.0</span></div>
+            <div class="control-head">
+              <label for="bump0">Bump FL (<code>T 100 #1</code>) <span class="tip-badge" title="Firmware 0x08020880: signed front-left suspension impulse added directly onto A-frame targets for road rumble / kerbs.">?</span></label>
+              <span class="readout" id="valBump0">0.0</span>
+            </div>
             <input type="range" id="bump0" min="-100" max="100" value="0">
+            <div class="control-help">Front-left suspension offset (-10 to +10)</div>
           </div>
           <div class="control-row">
-            <div class="control-head"><label for="bump1">Bump FR (T 100 #2)</label><span class="readout" id="valBump1">0.0</span></div>
+            <div class="control-head">
+              <label for="bump1">Bump FR (<code>T 100 #2</code>) <span class="tip-badge" title="Firmware 0x08020880: signed front-right suspension impulse added onto A-frame targets.">?</span></label>
+              <span class="readout" id="valBump1">0.0</span>
+            </div>
             <input type="range" id="bump1" min="-100" max="100" value="0">
+            <div class="control-help">Front-right suspension offset (-10 to +10)</div>
           </div>
           <div class="control-row">
-            <div class="control-head"><label for="bump2">Bump RL (T 100 #3)</label><span class="readout" id="valBump2">0.0</span></div>
+            <div class="control-head">
+              <label for="bump2">Bump RL (<code>T 100 #3</code>) <span class="tip-badge" title="Firmware 0x08020880: signed rear-left suspension impulse added onto A-frame targets.">?</span></label>
+              <span class="readout" id="valBump2">0.0</span>
+            </div>
             <input type="range" id="bump2" min="-100" max="100" value="0">
+            <div class="control-help">Rear-left suspension offset (-10 to +10)</div>
           </div>
           <div class="control-row">
-            <div class="control-head"><label for="bump3">Bump RR (T 100 #4)</label><span class="readout" id="valBump3">0.0</span></div>
+            <div class="control-head">
+              <label for="bump3">Bump RR (<code>T 100 #4</code>) <span class="tip-badge" title="Firmware 0x08020880: signed rear-right suspension impulse added onto A-frame targets.">?</span></label>
+              <span class="readout" id="valBump3">0.0</span>
+            </div>
             <input type="range" id="bump3" min="-100" max="100" value="0">
+            <div class="control-help">Rear-right suspension offset (-10 to +10)</div>
           </div>
         </div>
 
-        <div class="section-label">Direct Single-Motor Bench Move (Requires Detached Bench Mode on HW)</div>
+        <div class="section-label">Direct Single-Motor Bench Move (<code>x &lt;motor&gt; &lt;pos&gt; &lt;speed&gt;</code>) <span class="tip-badge" title="Firmware 0x0802169c: sets control_mode=3 (position) and moves one motor in raw encoder counts. 4,096 counts = 15 mm (1 rev). Strictly blocked on UDP so broadcast cannot move 3 boards at once; requires USB CDC + ARMED + Detached Bench Mode.">?</span></div>
+        <div class="control-help" style="margin-bottom:6px;">
+          4,096 counts = 15 mm (1 ballscrew rev) &middot; Hard-capped at 40,000 counts (~146 mm) &amp; 5,000 counts/s (~18 mm/s). <strong>USB CDC + Detached Bench Mode only</strong> (blocked on UDP).
+        </div>
         <div class="row-inline">
-          <select id="xMotor">
+          <select id="xMotor" title="0 = axis0 (Axes 1, 3, or 5) · 1 = axis1 (Axes 2, 4, or 6)">
             <option value="0">Motor 0 (axis0: 1/3/5)</option>
             <option value="1">Motor 1 (axis1: 2/4/6)</option>
           </select>
-          <input type="number" id="xPos" value="4096" min="0" max="40000" step="500" style="width:110px" title="Target counts (max 40000; 4096 = 15 mm)">
-          <input type="number" id="xSpeed" value="1000" min="100" max="5000" step="100" style="width:95px" title="Speed (counts/s, max 5000)">
+          <input type="number" id="xPos" value="4096" min="0" max="40000" step="500" style="width:110px" title="Target position in encoder counts (0–40,000; 4,096 = 15 mm)">
+          <input type="number" id="xSpeed" value="1000" min="100" max="5000" step="100" style="width:95px" title="Move speed in counts/s (100–5,000; 4,096 counts/s = 15 mm/s)">
           <button class="btn btn-sm btn-primary" id="btnSendX">Send x Move</button>
         </div>
       </div>
 
       <!-- TAB 3: CALIBRATE & HAND-SPIN ENCODER -->
       <div class="tab-pane" id="tab-calibrate">
-        <div class="section-label">Step 1: Live Hand-Spin AS5047P Encoder Test (IDLE, Zero Torque)</div>
+        <div class="section-label">Step 1: Read-Only Live Hand-Spin AS5047P Encoder Test (Fibre USB v0.1)</div>
+        <div class="control-help" style="margin-bottom:6px;">
+          Strictly read-only (verifies exact board serial number; never drops a loaded axis into IDLE). Rotate the detached ballscrew by hand and verify smooth ~4,096 counts/rev and Index pulse.
+        </div>
         <div class="row-inline">
           <select id="calBoard">
             <option value="56" selected>Board 5-6 (0x207835843056)</option>
@@ -190,11 +239,11 @@
           </div>
         </div>
 
-        <div class="section-label">Step 2: Guided Horizontal Bench Calibration (Fixes 2021 PDF Typo)</div>
+        <div class="section-label">Step 2: Guided Horizontal Bench Calibration (Requires Detached Bench Mode)</div>
         <div class="safety-box">
           <label>
             <input type="checkbox" id="chkCalSafe">
-            <span><strong>Safety check:</strong> Actuator is mechanically <strong>detached</strong> from the upper platform, lying <strong>horizontal</strong> on the floor, extended &ge; 10 cm, and the red <code>AS5047P</code> endcap is bolted on squarely (verified smooth 4096 CPR above).</span>
+            <span><strong>Safety check (spins motor at 36A over Fibre USB!):</strong> Actuator is mechanically <strong>detached</strong> from the upper platform, lying <strong>horizontal</strong> on the floor, extended &ge; 10 cm, red <code>AS5047P</code> endcap is bolted squarely, and <strong>Detached Bench Mode</strong> (Tab 1) is checked.</span>
           </label>
         </div>
         <div class="row-inline" style="margin-bottom:8px;">
@@ -227,8 +276,8 @@
             <input type="text" id="trUdpIp" value="255.255.255.255">
           </div>
           <div class="field">
-            <label for="trUdpBind">Local Bind Interface (en6 / 0.0.0.0)</label>
-            <select id="trUdpBind"><option value="0.0.0.0">0.0.0.0 (All interfaces)</option></select>
+            <label for="trUdpBind">Local Bind Interface (pick en6 on macOS!)</label>
+            <select id="trUdpBind"><option value="0.0.0.0">0.0.0.0 (All interfaces — Wi-Fi risk on macOS)</option></select>
           </div>
         </div>
         <div class="row-inline" style="margin-bottom:14px;">
@@ -239,23 +288,23 @@
         <div class="section-label">Hardware Safety Interlock &amp; Slew-Rate Limiter</div>
         <div class="control-row" style="margin-bottom:10px;">
           <div class="control-head">
-            <label for="slewLimit">Max Outgoing Slew Rate (prevents step jumps)</label>
+            <label for="slewLimit">Max Outgoing Slew Rate <span class="tip-badge" title="Caps how fast outgoing A-frame targets can change per second, preventing violent step jumps on slider drag, wave start, or FlyPT alt-tab.">?</span></label>
             <span class="readout" id="valSlewLimit">10,000 u16/s (~78 mm/s)</span>
           </div>
           <input type="range" id="slewLimit" min="2000" max="25000" step="500" value="10000">
         </div>
         <div class="safety-box" style="margin:0 0 12px;">
-          <strong>Hardware E-Stop Reminder:</strong> Software E-Stop (<span class="kbd">Space</span>/<span class="kbd">Esc</span>) disarms output and sends 5&times; stop frames, but cannot recover a hung ODrive or OS freeze. Always keep a physical AC mains cutoff within reach (see <code>kb/hardware/e-stop-design.md</code>).
+          <strong>Hardware E-Stop Reminder:</strong> Software E-Stop (<span class="kbd">Space</span>/<span class="kbd">Esc</span>) disarms output, kills calibration, and sends 5&times; stop frames (<code>P2</code> smooth park on UDP, <code>P 1</code> freeze on USB CDC), but cannot recover a hung ODrive or OS freeze. Always keep a physical AC mains cutoff within reach (see <code>kb/hardware/e-stop-design.md</code>).
         </div>
 
         <div class="section-label">FlyPT Mover (Win11 VM) UDP Safety Proxy</div>
         <p style="margin:0 0 8px; color:var(--muted); font-size:12px;">
-          Point FlyPT Mover in Win11 Parallels at your Mac host IP (e.g. <code>10.211.55.2</code>) on the listen port below. Mission Control visualizes incoming poses in 3D, clamps travel, and relays to the rig with instant <code>Space</code> E-stop override.
+          Point FlyPT Mover in Win11 Parallels at your Mac host IP (e.g. <code>10.211.55.2</code>) on the listen port below. Proxy clamps travel, enforces slew-rate limiting, caps incoming gains to your Tab 2 safe tuning, blocks remote <code>P3</code> lift, and gives instant <code>Space</code> E-stop override.
         </p>
         <div class="field-grid" style="margin-bottom:10px;">
           <div class="field">
-            <label for="pxPort">Listen UDP Port</label>
-            <input type="number" id="pxPort" value="20109">
+            <label for="pxPort">Listen UDP Port (1024–65535)</label>
+            <input type="number" id="pxPort" value="20109" min="1024" max="65535">
           </div>
           <div class="field">
             <label for="pxScale">Travel Clamp Scale (<span id="valPxScale">50%</span>)</label>
@@ -264,7 +313,7 @@
         </div>
         <div class="row-inline" style="margin-bottom:8px;">
           <label class="row-inline" style="font-size:12px;">
-            <input type="checkbox" id="chkPxForward"> Forward frames live to active transport
+            <input type="checkbox" id="chkPxForward"> Forward frames live to active transport (requires ARMED + LIFTED)
           </label>
           <button class="btn btn-primary btn-sm" id="btnProxyStart">Start Proxy</button>
           <button class="btn btn-sm" id="btnProxyStop">Stop Proxy</button>
@@ -281,7 +330,7 @@
 
       <!-- TAB 5: WIRE CONSOLE & C8 CONFIG -->
       <div class="tab-pane" id="tab-console">
-        <div class="section-label">Insecta Firmware Readback Queries</div>
+        <div class="section-label">Insecta Firmware Readback Queries (Always Safe Even When Disarmed)</div>
         <div class="row-inline" style="margin-bottom:8px;">
           <button class="btn btn-sm btn-primary" data-query="c8">c8 (Serial)</button>
           <button class="btn btn-sm" data-query="C 8 0">C 8 0 (Axis 0 Cfg)</button>
@@ -292,9 +341,9 @@
 
         <div class="kv-grid" id="decodedCfg"></div>
 
-        <div class="section-label">Raw ASCII Command &amp; Wire Log</div>
+        <div class="section-label">Raw ASCII Command &amp; Wire Log (Mutating Commands Require Detached Bench Mode)</div>
         <div class="row-inline" style="margin-bottom:8px;">
-          <input type="text" id="rawCmd" placeholder="e.g. c8, C 8 0, G 0 50 50 50 50 0 50" style="flex:1" dir="auto">
+          <input type="text" id="rawCmd" placeholder="e.g. c8, C 8 0, G 0 40 40 50 50 0 40" style="flex:1" dir="auto">
           <button class="btn btn-sm btn-primary" id="btnSendRaw">Send</button>
         </div>
         <div class="console" id="wireLog"></div>
@@ -310,7 +359,7 @@
       <h3>Keyboard Shortcuts</h3>
       <div class="shortcut-list" id="shortcutList"></div>
       <div class="row-inline" style="justify-content:flex-end;">
-        <button class="btn btn-sm" id="btnCloseHelp">Close <span class="kbd">Esc</span></button>
+        <button class="btn btn-sm" id="btnCloseHelp">Close</button>
       </div>
     </div>
   </div>
