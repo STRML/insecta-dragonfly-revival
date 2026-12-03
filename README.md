@@ -103,17 +103,21 @@ Both firmware tracks are built and verified in this repo:
 
 - [x] Reverse-engineered `odrive/firmware-axis-56.bin` (version, UART4 baud rate, full command jump table, Sector 11 NVM, 64-bit serial lock)
 - [x] Audited all three boards' wiring, phase colors, power stage, and `AS5047P` encoder hardware
-- [x] Built local tooling: firmware patcher, NVM dump auditor, unified config generator, zero-`tup` ARM cross-compiler for `0.5.6` `v3.6-24V`, live USB & Ethernet probes, safe UDP/serial tester
-- [x] Powered up the rig (`20.97 V` bus healthy) and confirmed USB connection to Board 5-6 (`0x0000207835843056`)
-- [ ] Probe Boards 1-2 and 3-4 over USB + capture raw ST-Link flash backups
-- [ ] Clean/reflow Axis 6's `AS5047P` endcap solder joints, insulate exposed UART splices, and bench-calibrate Axis 6
-- [ ] Reflash Board 5-6, unify configs across all 3 boards, and run first synchronized `P3`/`P2` 6-DOF lift
+- [x] Built local tooling: firmware patcher, NVM dump auditor, unified config generator, zero-`tup` ARM cross-compiler for `0.5.6` `v3.6-24V`, Track A `0.4.8` configurator, live USB & Ethernet probes, safe UDP/serial tester
+- [x] Probed all 3 boards live (`20.4-21.4 V` bus healthy; all 3 turned out to be on mainline `0.5.6`, making the Oct 2023 ST-Link dump the only surviving copy of Insecta `0.4.8-dev`)
+- [x] Flashed all 3 boards to unlocked Insecta `0.4.8-dev` (`12 d0 -> 12 e0`) over USB DFU and verified live on silicon (`C 8 0` / `C 8 1` answered on Boards 1-2 and 3-4 despite different STM32 serials)
+- [x] Unified configs (`drive_id` `120`/`121`/`122`, `trav_upper_lim = 140000`, `vel_limit = 204800`) and verified index-search + closed-loop hold with zero errors on **5 of 6 axes** (Axes 1-5)
+- [ ] Clean/reflow Axis 6's `AS5047P` endcap solder joints, insulate exposed UART splices, and bench-calibrate Axis 6 horizontally
+- [ ] Reattach Axis 6 and run first synchronized `P3`/`P2` 6-DOF lift over Ethernet
+
+Full bench-by-bench record in **[DEVICE_LOG.md](DEVICE_LOG.md)**.
 
 ## Repository layout
 
 | Path | Contents |
 |---|---|
 | [TIMELINE.md](TIMELINE.md) | Chronological story of the build, failures, dead ends, and reverse engineering (2019-2026) |
+| [DEVICE_LOG.md](DEVICE_LOG.md) | Timestamped log of every live read, DFU flash, config write, and verification on the rig |
 | [kb/index.md](kb/index.md) | Structured technical knowledge base (hardware, firmware disassembly, protocols, calibration) |
 | [plans/README.md](plans/README.md) | Phased revival plans, safety gates, and bench checklists |
 | [tools/](tools/) | Python scripts for patching, auditing dumps, cross-compiling `0.5.6` `v3.6-24V`, probing live ODrives, and UDP/serial testing |

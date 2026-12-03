@@ -98,11 +98,18 @@ Everything clicked in a single teardown and reverse-engineering session:
   </tr>
 </table>
 
+## December 2-3, 2026 - Live bench bring-up: all 3 boards flashed and 5 of 6 axes verified
+
+- Probed all three boards over USB (`20.4-21.4 V` bus healthy) and discovered **all three** were running mainline ODrive `0.5.6` from earlier recovery attempts - making that October 2023 ST-Link dump (`odrive/firmware-axis-56.bin`) the only surviving copy of Insecta's firmware.
+- Chose Track A (keeping the existing single Ethernet-to-UART4 bridge instead of running 3x USB) and flashed `build/insecta-0.4.8/insecta-0.4.8-unlocked-no-nvm.bin` (`185,856` bytes) onto all three boards over USB DFU (`odrv0.enter_dfu_mode()` + `dfu-util`, no ST-Link needed).
+- **Live silicon proof of the 1-byte serial-lock bypass:** Boards 1-2 (`0x0000205135853056`) and 3-4 (`0x0000207c35853056`) both answered serial-gated `C 8 0` / `C 8 1` commands (`D1 T1001 0 ...`) despite having different STM32 UIDs from Board 5-6 (`0x0000207835843056`).
+- Loaded unified configs (`drive_id` `120`/`121`/`122`, `trav_upper_lim = 140000`, `vel_limit = 204800`, `70 A`) using `tools/track_a_configure.py` and verified `ENCODER_INDEX_SEARCH` + `CLOSED_LOOP_CONTROL` with zero errors on **Axes 1, 2, 3, 4, and 5** (full log in [DEVICE_LOG.md](DEVICE_LOG.md)).
+- Left **Axis 6** safely in `IDLE` (`startup_* = False`) pending endcap solder inspection and horizontal bench calibration.
+
 ---
 
 ## Up next
 
-1. Probe Boards 1-2 and 3-4 over USB and dump their raw 1 MB flash via ST-Link before touching them.
-2. Clean/reflow Axis 6's `AS5047P` endcap (`P2` header), insulate the exposed UART4 splices above Boards 3-4 and 5-6, and re-seat the endcap.
-3. Flash Board 5-6 back to Insecta `0.4.8-dev`, unify all three boards' configs (`drive_id` `120`/`121`/`122`, `trav_upper_lim = 140000`, `vel_limit = 204800`), bench-calibrate Axis 6, and verify a clean `P3`/`P2` 6-DOF lift.
-4. Once Track A is flying smoothly, decide whether to stay on unlocked `0.4.8-dev` or migrate all three boards to our compiled open-source `0.5.6` (`v3.6-24V`) build.
+1. Clean/reflow Axis 6's `AS5047P` endcap (`P2` header), insulate the exposed bare-copper UART4 splices above Boards 3-4 and 5-6, and re-seat the endcap.
+2. Hand-spin verify `4096` counts/rev on Axis 6 (`IDLE`), run horizontal bench calibration on Board 5-6 (`axis1`), and save both `motor.pre_calibrated` and `encoder.pre_calibrated` + startup flags.
+3. Reattach Axis 6, close the central bay cover, and run the first synchronized `P3`/`P2` 6-DOF lift over Ethernet.
