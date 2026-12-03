@@ -78,8 +78,8 @@
       }
       if (!res.ok || data.ok === false) {
         console.error("API error:", path, data);
-        if (path === "/api/power" && body?.action === "estop") {
-          showEstopAlarm(data.error || `E-STOP failed with HTTP ${res.status}`);
+        if (path === "/api/power" && (body?.action === "estop" || (body?.action === "park" && isLiveHardware()))) {
+          showEstopAlarm(data.error || `${body.action.toUpperCase()} failed with HTTP ${res.status} — HIT PHYSICAL AC CUTOFF!`);
         } else {
           showToast(data.error || `Request failed (${res.status})`);
         }
@@ -87,8 +87,8 @@
       return data;
     } catch (err) {
       console.error("Network error:", path, err);
-      if (path === "/api/power" && body?.action === "estop") {
-        showEstopAlarm(`E-STOP network error (${err.message || err}) — HIT PHYSICAL AC CUTOFF IMMEDIATELY!`);
+      if (path === "/api/power" && (body?.action === "estop" || (body?.action === "park" && isLiveHardware()))) {
+        showEstopAlarm(`${body.action.toUpperCase()} network error (${err.message || err}) — HIT PHYSICAL AC CUTOFF IMMEDIATELY!`);
       } else {
         showToast("Backend unreachable — check server.py");
       }
@@ -96,8 +96,8 @@
     }
   }
 
-  // Coalesced POST sender for sliders (max 1 in-flight + latest pending value + .cancel() for E-Stop/Zero)
-  function makeCoalescedPoster(path) {
+  // Coalesced POST sender for sliders (merges partial pose updates + .cancel() for E-Stop/Zero)
+  function makeCoalescedPoster(path, mergeFields = false) {
     let inFlight = false;
     let pending = null;
     async function flush() {
@@ -110,17 +110,19 @@
       if (pending !== null) flush();
     }
     const fn = (payload) => {
-      pending = payload;
+      pending = (mergeFields && pending) ? { ...pending, ...payload } : { ...payload };
       flush();
     };
     fn.cancel = () => { pending = null; };
     return fn;
   }
-  const postPoseCoalesced = makeCoalescedPoster("/api/pose");
-  const postAxesCoalesced = makeCoalescedPoster("/api/axes");
+  const postPoseCoalesced = makeCoalescedPoster("/api/pose", true);
+  const postAxesCoalesced = makeCoalescedPoster("/api/axes", false);
 
   function isInputBusy(el) {
-    return Boolean(el && (el === draggingInputEl || el === document.activeElement));
+    if (!el) return false;
+    if (el.tagName === "INPUT" && el.type === "range") return el === draggingInputEl;
+    return el === draggingInputEl || el === document.activeElement;
   }
 
   function markSessionExpired() {
@@ -212,6 +214,7 @@
       if (r2.ok === false) return;
     }
     if (snap.pose) await api("/api/pose", snap.pose);
+    document.activeElement?.blur?.();
   }
 
   // -------------------------------------------------------------------------
@@ -266,12 +269,13 @@
       e.preventDefault();
       e.stopPropagation();
       if (e.repeat) return;
+      const hazardActive = (isLiveHardware() && serverState?.armed) || Boolean(serverState?.calibration?.running);
       if ($("confirmModal").classList.contains("open")) {
         closeConfirmModal(false);
-        if (isLiveHardware() && serverState?.armed) fireEstop();
+        if (hazardActive) fireEstop();
         return;
       }
-      if ($("helpModal").classList.contains("open") && (!isLiveHardware() || !serverState?.armed)) {
+      if ($("helpModal").classList.contains("open") && !hazardActive) {
         $("helpModal").classList.remove("open");
         return;
       }
@@ -424,9 +428,8 @@
       el.addEventListener("input", () => {
         const val = parseFloat(el.value);
         $(`valPose_${d.key}`).textContent = `${val.toFixed(1)} ${d.unit}`;
-        const fullPose = {};
-        for (const p of POSE_DEFS) fullPose[p.key] = parseFloat($(`pose_${p.key}`).value);
-        postPoseCoalesced(fullPose);
+        // Send ONLY the edited axis so stale DOM values on other sliders can never trigger surprise motion!
+        postPoseCoalesced({ [d.key]: val });
       });
     }
 
@@ -443,7 +446,9 @@
     for (let i = 0; i < 6; i++) {
       const el = $(`rawAx_${i}`);
       el.addEventListener("input", () => {
-        const vals = Array.from({ length: 6 }, (_, j) => parseInt($(`rawAx_${j}`).value, 10));
+        const base = serverState?.target_axes_u16 || serverState?.axes_u16 || [32767, 32767, 32767, 32767, 32767, 32767];
+        const vals = base.slice(0, 6);
+        vals[i] = parseInt(el.value, 10);
         $(`valRawAx_${i}`).textContent = vals[i];
         postAxesCoalesced({ axes_u16: vals });
       });
@@ -481,6 +486,7 @@
     }
     postPoseCoalesced.cancel();
     postAxesCoalesced.cancel();
+    document.activeElement?.blur?.();
     pushUndo();
     await api("/api/wave", { mode: "off" });
     await api("/api/pose", { surge: 0, sway: 0, heave: 0, roll: 0, pitch: 0, yaw: 0 });
@@ -809,11 +815,11 @@
     }
     if (lastSrv.udp_bind_ip !== s.udp_bind_ip) {
       $("trUdpBind").value = s.udp_bind_ip;
-      lastSrv.udp_bind_ip = s.udp_bind_ip;
+      if ($("trUdpBind").value === s.udp_bind_ip) lastSrv.udp_bind_ip = s.udp_bind_ip;
     }
     if (lastSrv.cdc_port !== s.cdc_port) {
       $("trCdcPort").value = s.cdc_port;
-      lastSrv.cdc_port = s.cdc_port;
+      if ($("trCdcPort").value === s.cdc_port) lastSrv.cdc_port = s.cdc_port;
     }
     if (lastSrv.px_port !== s.proxy.listen_port) {
       $("pxPort").value = s.proxy.listen_port;
@@ -961,10 +967,12 @@
     if (prevCdc) cdcSel.value = prevCdc;
 
     const bindSel = $("trUdpBind");
-    const prevBind = bindSel.value || serverState?.udp_bind_ip || "0.0.0.0";
+    const srvBind = serverState?.udp_bind_ip;
+    const prevBind = (bindSel.value && bindSel.value !== "0.0.0.0") ? bindSel.value : (srvBind || "0.0.0.0");
     bindSel.innerHTML = `<option value="0.0.0.0">0.0.0.0 (All interfaces — Wi-Fi risk on macOS)</option>` +
       (hw.interfaces || []).map((i) => `<option value="${escapeHtml(i.ip)}">${escapeHtml(i.iface)} (${escapeHtml(i.ip)})</option>`).join("");
     if (prevBind) bindSel.value = prevBind;
+    if (srvBind && bindSel.value === srvBind) lastSrv.udp_bind_ip = srvBind;
   }
 
   function wireEvents() {
@@ -1049,7 +1057,7 @@
       }
       api("/api/power", { action: "lift" });
     });
-    $("btnPark").addEventListener("click", () => api("/api/power", { action: "park" }));
+    $("btnPark").addEventListener("click", () => { document.activeElement?.blur?.(); api("/api/power", { action: "park" }); });
     $("btnPause").addEventListener("click", () => api("/api/power", { action: "pause" }));
     $("btnResume").addEventListener("click", async () => {
       if (isLiveHardware()) {
@@ -1123,6 +1131,7 @@
     });
 
     $("btnTuneSafe").addEventListener("click", () => {
+      document.activeElement?.blur?.();
       pushUndo();
       const payload = { vel_limit: 40, accel: 40, gain: 50, response: 50, rpm_gain: 0 };
       if (!isLiveHardware() || !["LIFTING", "LIFTED", "PAUSED"].includes(serverState?.power_state)) {
@@ -1143,18 +1152,17 @@
       api("/api/tuning", { vel_limit: 100, accel: 100, gain: 100, response: 100, rpm_gain: 50, travel: 100 });
     });
 
-    const pushTac = () => api("/api/tactile", {
-      rpm: parseInt($("tacRpm").value, 10),
-      throttle: parseInt($("tacThrottle").value, 10) / 100,
-      bumps: [0, 1, 2, 3].map((i) => parseInt($(`bump${i}`).value, 10) / 10),
-    });
     $("tacRpm").addEventListener("input", () => { $("valTacRpm").textContent = `${$("tacRpm").value} RPM`; });
-    $("tacRpm").addEventListener("change", pushTac);
+    $("tacRpm").addEventListener("change", () => api("/api/tactile", { rpm: parseInt($("tacRpm").value, 10) }));
     $("tacThrottle").addEventListener("input", () => { $("valTacThrottle").textContent = `${$("tacThrottle").value}%`; });
-    $("tacThrottle").addEventListener("change", pushTac);
+    $("tacThrottle").addEventListener("change", () => api("/api/tactile", { throttle: parseInt($("tacThrottle").value, 10) / 100 }));
     for (let i = 0; i < 4; i++) {
       $(`bump${i}`).addEventListener("input", () => { $(`valBump${i}`).textContent = (parseInt($(`bump${i}`).value, 10) / 10).toFixed(1); });
-      $(`bump${i}`).addEventListener("change", pushTac);
+      $(`bump${i}`).addEventListener("change", () => {
+        const bumps = [...(serverState?.tactile?.bumps || [0, 0, 0, 0])];
+        bumps[i] = parseInt($(`bump${i}`).value, 10) / 10;
+        api("/api/tactile", { bumps });
+      });
     }
 
     $("btnSendX").addEventListener("click", async () => {

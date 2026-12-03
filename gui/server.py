@@ -556,6 +556,8 @@ class RigController:
         new_udp_ip = _validate_ipv4(udp_ip if udp_ip is not None else self.udp_target_ip, "udp_target_ip")
         new_udp_port = _finite_int(udp_port if udp_port is not None else self.udp_port, 1, 65535, "udp_port")
         with self.lock:
+            if mode == "cdc" and self.cal_status["running"]:
+                raise PermissionError("Cannot open USB CDC while 36A Fibre calibration is running")
             if mode == "udp" and self.proxy_running and new_udp_port == self.proxy_listen_port:
                 raise ValueError(f"UDP port {new_udp_port} conflicts with active FlyPT proxy listen port — stop proxy or pick another port")
         new_udp_bind = _validate_ipv4(
@@ -683,6 +685,8 @@ class RigController:
                 want_arm = bool(armed)
                 if want_arm and self.transport == "sim":
                     raise ValueError("Switch transport to UDP or USB CDC before arming hardware")
+                if want_arm and self.cal_status["running"]:
+                    raise PermissionError("Cannot ARM motion transport while 36A Fibre calibration is running")
                 self.armed = want_arm
                 if not self.armed:
                     self._tx_epoch += 1
@@ -933,8 +937,8 @@ class RigController:
                 self.lift_ready_at = 0.0
                 self._reset_pose_to_center()
                 tr = self.transport
-            killed_cal, cal_idle_ok = self._kill_fibre_procs()
 
+            # Send 5x stop frames FIRST so UDP/CDC E-STOP is NEVER delayed behind libusb/Fibre cleanup!
             cmd = "P 1" if tr == "cdc" else "P2"
             tx_successes = 0
             for i in range(5):
@@ -943,6 +947,8 @@ class RigController:
                     tx_successes += 1
                 if tr != "sim":
                     time.sleep(0.03)
+
+            killed_cal, cal_idle_ok = self._kill_fibre_procs()
             if killed_cal and not cal_idle_ok:
                 self.log_wire("ERR", "E-STOP FIBRE IDLE ABORT FAILED — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
                 self.broadcast_state()
@@ -958,6 +964,7 @@ class RigController:
         if action == "park":
             with self.lock:
                 self._tx_epoch += 1
+                prev_state = self.power_state
                 self.wave["mode"] = "off"
                 self.streaming = False
                 self.proxy_forward = False
@@ -968,13 +975,20 @@ class RigController:
             cmd = "P 2" if tr == "cdc" else "P2"
             tx_ok_any = False
             for i in range(3):
-                ok, _ = self.send_raw(cmd, quiet=(i > 0))
+                ok, _ = self.send_raw(cmd, quiet=(i > 0), flush_cdc=(i == 0 and tr == "cdc"))
                 tx_ok_any = tx_ok_any or ok
                 if tr != "sim":
                     time.sleep(0.03)
-            self.broadcast_state()
             if tr != "sim" and not tx_ok_any:
-                raise RuntimeError("Park TX failed — verify transport or use physical AC cutoff")
+                with self.lock:
+                    self.armed = False
+                    self.detached_bench_mode = False
+                    if prev_state in ("LIFTING", "LIFTED", "PAUSED"):
+                        self.power_state = prev_state
+                self.log_wire("ERR", "PARK TX FAILED (0/3 sent) — DISARMED; HIT PHYSICAL AC CUTOFF!")
+                self.broadcast_state()
+                raise RuntimeError("PARK TX FAILED — DISARMED! Verify transport or hit physical AC cutoff.")
+            self.broadcast_state()
             return {"ok": True, "power_state": "PARKED", "armed": self.armed}
 
         if action == "pause":
@@ -999,6 +1013,8 @@ class RigController:
         if action == "lift":
             with self.lock:
                 self.require_motion_armed("P3 Lift")
+                if self.cal_status["running"]:
+                    raise PermissionError("Blocked P3 Lift: 36A Fibre calibration is currently running!")
                 self._tx_epoch += 1
                 epoch = self._tx_epoch
                 self.wave["mode"] = "off"
@@ -1157,10 +1173,10 @@ class RigController:
                         self.power_state = "LIFTED"
                         self.log_wire("SYS", "P3 Lift settling complete -> LIFTED (live motion unlocked)")
 
-                    # Dead-Man Watchdog covers armed hardware AND active 36A Fibre calibration!
+                    # Dead-Man Watchdog covers armed hardware (including PAUSED) AND active 36A Fibre calibration!
                     active_hw = (
                         (self.transport != "sim" and self.armed and (
-                            self.power_state in ("LIFTING", "LIFTED") or self.proxy_forward or self.wave["mode"] != "off" or self.streaming
+                            self.power_state in ("LIFTING", "LIFTED", "PAUSED") or self.proxy_forward or self.wave["mode"] != "off" or self.streaming
                         ))
                         or self.cal_status["running"]
                     )
@@ -1244,7 +1260,14 @@ class RigController:
             ready_evt = threading.Event()
             bind_err: list[str] = []
 
+            # Re-validate under self.lock AFTER stopping old proxy (prevents E-STOP/CDC TOCTOU race!)
             with self.lock:
+                if port == self.udp_port:
+                    raise ValueError(f"FlyPT proxy listen port ({port}) must differ from rig UDP target port ({self.udp_port})")
+                if forward:
+                    self.require_motion_armed("FlyPT Live Proxy Forward")
+                    if self.transport == "cdc":
+                        raise ValueError("FlyPT UDP proxy live forwarding is only supported on UDP or SIM transport (not single-board CDC)")
                 self.proxy_listen_port = port
                 self.proxy_forward = bool(forward)
                 self.proxy_scale = sc_clean
@@ -1292,7 +1315,7 @@ class RigController:
                         with self.lock:
                             self.proxy_packets += 1
                             self.proxy_last_frame = text[:160]
-                            fwd = self.proxy_forward and (self.transport == "sim" or self.armed)
+                            fwd = self.proxy_forward and self.transport != "cdc" and (self.transport == "sim" or self.armed)
                             lifted = self.power_state == "LIFTED"
                             sc = self.proxy_scale
                             parts = text.split()
@@ -1303,6 +1326,18 @@ class RigController:
                                         max(0, min(65535, int(round(32767.0 + (v - 32767.0) * sc))))
                                         for v in raw_axes
                                     ]
+                                    # Validate ALL trailing fields BEFORE mutating output_axes_u16!
+                                    t = self.tuning
+                                    rpm_in = _finite_int(parts[7], 0, 16383, "rpm") if len(parts) > 7 else 0
+                                    acc_in = _finite_int(parts[8], 0, 100, "acc") if len(parts) > 8 else 0
+                                    g_keys = ("vel_limit", "accel", "gain", "response", "rpm_gain")
+                                    capped_g = []
+                                    for idx, gk in enumerate(g_keys):
+                                        lo = 0 if gk == "rpm_gain" else 10
+                                        in_g = _finite_int(parts[9 + idx], lo, 100, gk) if len(parts) > (9 + idx) else t[gk]
+                                        capped_g.append(max(lo, min(in_g, int(t[gk]))))
+                                    pinned_travel = max(10, min(100, int(t["travel"])))
+
                                     # View-Only updates isolated preview ONLY — NEVER touches live targets!
                                     self.proxy_preview_axes_u16 = scaled
                                     if fwd and lifted:
@@ -1317,17 +1352,6 @@ class RigController:
                                             else:
                                                 self.output_axes_u16[i] += math.copysign(max_step, diff)
                                         out_axes = [max(0, min(65535, int(round(v)))) for v in self.output_axes_u16]
-                                        t = self.tuning
-                                        rpm_in = _finite_int(parts[7], 0, 16383, "rpm") if len(parts) > 7 else 0
-                                        acc_in = _finite_int(parts[8], 0, 100, "acc") if len(parts) > 8 else 0
-                                        g_keys = ("vel_limit", "accel", "gain", "response", "rpm_gain")
-                                        capped_g = []
-                                        for idx, gk in enumerate(g_keys):
-                                            lo = 0 if gk == "rpm_gain" else 10
-                                            in_g = _finite_int(parts[9 + idx], lo, 100, gk) if len(parts) > (9 + idx) else t[gk]
-                                            capped_g.append(max(lo, min(in_g, int(t[gk]))))
-                                        # Pin travel strictly to GUI tuning.travel (never allow FlyPT dynamic travel step-drops/launches!)
-                                        pinned_travel = max(10, min(100, int(t["travel"])))
                                         fwd_frame = (
                                             f"A {out_axes[0]} {out_axes[1]} {out_axes[2]} {out_axes[3]} {out_axes[4]} {out_axes[5]} "
                                             f"{rpm_in} {acc_in} {capped_g[0]} {capped_g[1]} {capped_g[2]} {capped_g[3]} {capped_g[4]} {pinned_travel}"
@@ -1388,6 +1412,9 @@ class RigController:
         if not LEGACY_PY.exists():
             raise RuntimeError(f"Legacy ODrive 0.4.12 venv not found at {LEGACY_PY}")
 
+        with self.lock:
+            if self.cal_status["running"]:
+                raise PermissionError("Cannot start Spin Monitor while 36A Fibre calibration is running")
         exp_sn = EXPECTED_BOARD_SERIALS[board]
         self.stop_spin_monitor()
 
@@ -1395,6 +1422,8 @@ class RigController:
             self.configure_transport("sim")
 
         with self.lock:
+            if self.cal_status["running"]:
+                raise PermissionError("Cannot start Spin Monitor while 36A Fibre calibration is running")
             self.spin_board = board
             self.spin_axis = axis
             self.spin_data = {"status": "connecting"}
@@ -1420,6 +1449,17 @@ class RigController:
         env = dict(os.environ)
         env["DYLD_LIBRARY_PATH"] = "/opt/homebrew/lib"
         with self._proc_lock:
+            old_p = self._spin_proc
+            if old_p is not None and old_p.poll() is None:
+                try:
+                    old_p.terminate()
+                    old_p.wait(timeout=0.5)
+                except Exception:
+                    try:
+                        old_p.kill()
+                        old_p.wait(timeout=0.5)
+                    except Exception:
+                        pass
             proc = subprocess.Popen(
                 [str(LEGACY_PY), "-c", script],
                 stdout=subprocess.PIPE,
@@ -1486,7 +1526,7 @@ class RigController:
         if not LEGACY_PY.exists():
             raise RuntimeError(f"Legacy ODrive 0.4.12 venv not found at {LEGACY_PY}")
 
-        # Atomically reserve calibration slot under self.lock (prevents concurrent 36A launches & E-STOP race!)
+        # Atomically reserve calibration slot & disarm ALL hardware transports under self.lock!
         with self.lock:
             if not self.detached_bench_mode:
                 raise PermissionError(
@@ -1496,6 +1536,11 @@ class RigController:
                 raise PermissionError("Blocked Calibration: Park the rig first before calibrating over USB Fibre.")
             if self.cal_status["running"]:
                 raise RuntimeError("Calibration already in progress")
+            self._tx_epoch += 1
+            self.armed = False
+            self.wave["mode"] = "off"
+            self.streaming = False
+            self.proxy_forward = False
             self.cal_status = {"running": True, "log": ["Preparing bench calibration..."], "result": None}
             self._last_heartbeat = time.monotonic()
             with self._proc_lock:
@@ -1808,19 +1853,23 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/events":
+            too_many = False
+            q: queue.Queue = queue.Queue(maxsize=4)
             with RIG.lock:
                 if len(RIG.subscribers) >= 16:
-                    self._send_json({"ok": False, "error": "Too many SSE subscribers"}, status=429)
-                    return
-                q: queue.Queue = queue.Queue(maxsize=4)
-                RIG.subscribers.append(q)
-            self.connection.settimeout(None)
-            self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream")
-            self.send_header("Cache-Control", "no-cache")
-            self.send_header("Connection", "keep-alive")
-            self.end_headers()
+                    too_many = True
+                else:
+                    RIG.subscribers.append(q)
+            if too_many:
+                self._send_json({"ok": False, "error": "Too many SSE subscribers"}, status=429)
+                return
             try:
+                self.connection.settimeout(None)
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
                 self.wfile.write(f"data: {json.dumps(RIG.get_snapshot(), allow_nan=False)}\n\n".encode("utf-8"))
                 self.wfile.flush()
                 while not RIG._stop_event.is_set():
@@ -2049,8 +2098,8 @@ class Handler(BaseHTTPRequestHandler):
                 with RIG.lock:
                     if cmd not in READONLY_QUERY_ALLOWLIST:
                         RIG.require_bench_mode_if_hw(f"Raw mutating command '{cmd}'")
-                        if re.match(r"^P\s*0*[03]\b", cmd, re.I):
-                            raise PermissionError("Use the P3 Lift / Resume buttons instead of raw console so power state & lockout stay synced.")
+                        if cmd[:1].upper() == "P":
+                            raise PermissionError("Use the topbar Power buttons instead of raw 'P' commands so power state & lockout stay synced.")
                     epoch = None if cmd in READONLY_QUERY_ALLOWLIST else RIG._tx_epoch
                 ok, replies = RIG.send_raw(cmd, expect_reply=True, require_epoch=epoch)
                 RIG.broadcast_state()
