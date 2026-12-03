@@ -8,8 +8,8 @@
 
   let serverState = null;
   let undoStack = [];
-  let camYaw = 0.62;
-  let camPitch = 0.42;
+  let camYaw = 0.58;
+  let camPitch = 0.36;
   let camZoom = 1.0;
   let dragging = false;
   let lastMouse = { x: 0, y: 0 };
@@ -260,19 +260,20 @@
   // -------------------------------------------------------------------------
   function project3D(pt, w, h) {
     const [x, y, z] = pt;
-    const zShift = z - 460; // center vertically
+    const zShift = z - 430; // center vertically around mid-height of rig
     const cy = Math.cos(camYaw), sy = Math.sin(camYaw);
     const cp = Math.cos(camPitch), sp = Math.sin(camPitch);
 
     const x1 = x * cy - y * sy;
     const y1 = x * sy + y * cy;
-    const y2 = y1 * cp - zShift * sp;
-    const z2 = y1 * sp + zShift * cp;
+    // Positive camPitch orbits camera above the rig looking downward
+    const y2 = y1 * cp + zShift * sp;
+    const z2 = -y1 * sp + zShift * cp;
 
-    const fov = 1750 * camZoom;
-    const dist = 2350 + y2;
-    const scale = fov / Math.max(400, dist);
-    return [w * 0.5 + x1 * scale, h * 0.56 - z2 * scale, dist];
+    const fov = Math.min(w, h) * 1.48 * camZoom;
+    const dist = 3000 + y2;
+    const scale = fov / Math.max(500, dist);
+    return [w * 0.5 + x1 * scale, h * 0.55 - z2 * scale, dist];
   }
 
   function drawHexapod(state) {
@@ -571,7 +572,7 @@
     $("btnResume").addEventListener("click", () => api("/api/power", { action: "resume" }));
     $("btnEstop").addEventListener("click", () => api("/api/power", { action: "estop" }));
     $("btnZeroPose").addEventListener("click", () => zeroPose());
-    $("btnResetCam").addEventListener("click", () => { camYaw = 0.62; camPitch = 0.42; camZoom = 1.0; if (serverState) drawHexapod(serverState); });
+    $("btnResetCam").addEventListener("click", () => { camYaw = 0.58; camPitch = 0.36; camZoom = 1.0; if (serverState) drawHexapod(serverState); });
 
     // Modal
     $("btnHelp").addEventListener("click", () => $("helpModal").classList.add("open"));
@@ -591,7 +592,7 @@
     canvas.addEventListener("pointerup", () => { dragging = false; });
     canvas.addEventListener("wheel", (e) => {
       e.preventDefault();
-      camZoom = Math.max(0.55, Math.min(1.8, camZoom - e.deltaY * 0.001));
+      camZoom = Math.max(0.25, Math.min(2.6, camZoom - e.deltaY * 0.0012));
       if (serverState) drawHexapod(serverState);
     }, { passive: false });
 
