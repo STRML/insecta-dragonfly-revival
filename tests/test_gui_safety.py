@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Stateful Safety Fuzzer & Regression Test Suite for Dragonfly Mission Control
-(/Users/samuelreed/git/oss/insecta/gui/server.py).
+(gui/server.py).
 
 Zero real hardware required:
   - MockUDPReceiver: real loopback UDP socket capturing every packet with monotonic timestamps.
@@ -456,8 +456,10 @@ class LiveServerHarness:
         while time.monotonic() < deadline:
             with self.rig.lock:
                 if self.rig.power_state != "LIFTING":
-                    return
+                    break
             time.sleep(0.01)
+        # Allow the post-lift A -> 20ms -> P0 charge_pump unlatch burst to finish
+        time.sleep(0.05)
 
     def worker_loop_exceptions(self) -> list[str]:
         with self._log_lock:

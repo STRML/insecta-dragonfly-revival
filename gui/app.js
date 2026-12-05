@@ -818,8 +818,12 @@
       lastSrv.udp_target_ip = s.udp_target_ip;
     }
     if (lastSrv.udp_bind_ip !== s.udp_bind_ip) {
-      $("trUdpBind").value = s.udp_bind_ip;
-      if ($("trUdpBind").value === s.udp_bind_ip) lastSrv.udp_bind_ip = s.udp_bind_ip;
+      if (s.transport === "sim" && s.udp_bind_ip === "0.0.0.0" && $("trUdpBind").value && $("trUdpBind").value !== "0.0.0.0") {
+        lastSrv.udp_bind_ip = s.udp_bind_ip;
+      } else {
+        $("trUdpBind").value = s.udp_bind_ip;
+        if ($("trUdpBind").value === s.udp_bind_ip) lastSrv.udp_bind_ip = s.udp_bind_ip;
+      }
     }
     if (lastSrv.cdc_port !== s.cdc_port) {
       $("trCdcPort").value = s.cdc_port;
@@ -979,11 +983,18 @@
 
     const bindSel = $("trUdpBind");
     const srvBind = serverState?.udp_bind_ip;
-    const prevBind = (bindSel.value && bindSel.value !== "0.0.0.0") ? bindSel.value : (srvBind || "0.0.0.0");
+    let prevBind = (bindSel.value && bindSel.value !== "0.0.0.0") ? bindSel.value : (srvBind || "0.0.0.0");
+    const ifaces = hw.interfaces || [];
     bindSel.innerHTML = `<option value="0.0.0.0">0.0.0.0 (All interfaces — Wi-Fi risk on macOS)</option>` +
-      (hw.interfaces || []).map((i) => `<option value="${escapeHtml(i.ip)}">${escapeHtml(i.iface)} (${escapeHtml(i.ip)})</option>`).join("");
+      ifaces.map((i) => `<option value="${escapeHtml(i.ip)}">${escapeHtml(i.iface)} (${escapeHtml(i.ip)})</option>`).join("");
+    if (prevBind === "0.0.0.0") {
+      const preferred =
+        ifaces.find((i) => i.iface === "en6") ||
+        ifaces.find((i) => /^en\d+$/.test(i.iface) && i.iface !== "en0" && String(i.ip).startsWith("169.254."));
+      if (preferred) prevBind = preferred.ip;
+    }
     if (prevBind) bindSel.value = prevBind;
-    if (srvBind && bindSel.value === srvBind) lastSrv.udp_bind_ip = srvBind;
+    if (srvBind) lastSrv.udp_bind_ip = srvBind;
   }
 
   function wireEvents() {

@@ -37,6 +37,7 @@ import secrets
 import select
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import termios
@@ -607,6 +608,14 @@ class RigController:
             try:
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                if sys.platform == "darwin" and new_udp_bind not in ("0.0.0.0", "127.0.0.1"):
+                    # macOS routes 255.255.255.255 out the default route (en0/Wi-Fi)
+                    # even after bind(ip, 0) unless IP_BOUND_IF (25) pins the NIC.
+                    for item in discover_hardware().get("interfaces", []):
+                        if item.get("ip") == new_udp_bind and item.get("iface"):
+                            idx = socket.if_nametoindex(item["iface"])
+                            sock.setsockopt(socket.IPPROTO_IP, 25, struct.pack("I", idx))
+                            break
                 sock.bind((new_udp_bind, 0))
                 sock.setblocking(False)
                 new_sock = sock
@@ -1143,11 +1152,13 @@ class RigController:
                 tr = self.transport
                 t = dict(self.tuning)
             if tr == "cdc":
-                # Restore config_.vel_limit crushed by P 1 before sending P 0!
+                # Restore config_.vel_limit crushed by P 1, reset charge_pump via A frame FIRST, then clear hold_zero via P 0!
                 g_cmd = f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
                 self.send_raw(g_cmd, require_epoch=epoch)
                 with self.lock:
                     self._vel_limit_crushed = False
+                self._step_slew_and_send(0.0, quiet=True)
+                time.sleep(0.02)
                 ok, _ = self.send_raw("P 0", require_epoch=epoch)
                 if not ok:
                     with self.lock:
@@ -1156,7 +1167,17 @@ class RigController:
                     self.broadcast_state()
                     raise RuntimeError("P0 Resume TX failed or superseded by stop")
             else:
-                self.log_wire("SYS", "RESUMED motion output at held setpoint")
+                # Reset charge_pump via A frame FIRST, then send P0 so Axis::do_checks() doesn't re-latch hold_zero!
+                self._step_slew_and_send(0.0, quiet=True)
+                time.sleep(0.02)
+                ok, _ = self.send_raw("P0", expect_reply=False, require_epoch=epoch)
+                if not ok:
+                    with self.lock:
+                        if self._tx_epoch == epoch:
+                            self.power_state = "PAUSED"
+                    self.broadcast_state()
+                    raise RuntimeError("P0 Resume UDP TX failed or superseded by stop")
+                self.log_wire("SYS", "RESUMED motion output (sent A -> P0 to clear charge_pump latch)")
             self.broadcast_state()
             return {"ok": True, "power_state": self.power_state, "armed": self.armed}
 
@@ -1269,12 +1290,15 @@ class RigController:
                 last_tick = now
                 should_stream = False
                 trip_watchdog = False
+                send_post_lift_p0: tuple[str, int] | None = None
 
                 with self.lock:
                     if self.power_state == "LIFTING" and now >= self.lift_ready_at:
                         self.power_state = "LIFTED"
                         self._last_a_tx_ts = now
-                        self.log_wire("SYS", "P3 Lift settling complete (10s) -> LIFTED (live motion unlocked)")
+                        if self.transport != "sim" and self.armed:
+                            send_post_lift_p0 = ("P 0" if self.transport == "cdc" else "P0", self._tx_epoch)
+                        self.log_wire("SYS", "P3 Lift settling complete (10s) -> LIFTED (sending P0 + unlocking live motion)")
                     elif self.power_state == "PARKING" and now >= self.park_ready_at:
                         self.power_state = "PARKED"
                         self.log_wire("SYS", "P2 Park descent complete -> PARKED")
@@ -1331,6 +1355,14 @@ class RigController:
                         if any(abs(tgt[i] - self.output_axes_u16[i]) > 2.0 for i in range(6)):
                             should_stream = True
                     interval = 1.0 / max(15.0, min(60.0, float(self.stream_hz)))
+
+                if send_post_lift_p0 is not None and not trip_watchdog:
+                    p0_cmd, p0_ep = send_post_lift_p0
+                    # Send center A frame FIRST to reset charge_pump=0, THEN P0 to clear hold_zero!
+                    self._step_slew_and_send(0.0, quiet=True)
+                    time.sleep(0.02)
+                    self.send_raw(p0_cmd, expect_reply=False, quiet=False, require_epoch=p0_ep)
+                    last_stream = time.monotonic()
 
                 if trip_watchdog:
                     self.log_wire("ERR", "DEAD-MAN WATCHDOG (>2.5s no browser heartbeat) -> E-STOP + DISARM!")
