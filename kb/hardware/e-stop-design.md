@@ -70,8 +70,8 @@ If you want zero DIY mains wiring, put a UL-listed 15A/20A 120V inline E-stop di
 
 ## Option 3: Software "Soft-Park / Freeze" Layer (Secondary Convenience Only)
 
-Our `gui/` **Dragonfly Mission Control** app provides instant keyboard E-stop (`Space` or `Esc`) that sends:
-- **`P 1\r`** (Immediate Freeze — halts live motion stream & holds current position) or
-- **`P 2\r`** (Controlled Smooth Park — retracts all 6 axes smoothly at `-0.1 * trav_upper_lim` to bottom rest).
+Our `gui/` **Dragonfly Mission Control** app provides instant keyboard E-stop (`Space` or `Esc`) that disarms output, kills calibration/waves, and sends:
+- **`5x P2\r`** on Ethernet UDP (Controlled Smooth Park — retracts all 6 axes smoothly at `-0.1 * trav_upper_lim` to bottom rest; clicking **Freeze** on UDP stops streaming `A` frames so the 150 ms `charge_pump` latches `hold_zero`), or
+- **`2x P 1\r`** on direct USB CDC (Immediate Freeze — halts live motion stream & holds current position).
 
 You can also connect the Fanatec's **NO** contact (Pin 4 & 6) to a $4 USB-HID microcontroller (RP2040 / Pro Micro sending `Space`/`Esc` to the PC) for a cockpit-mounted **Soft Park** button — **always paired with a physical hardware AC mains cutoff (Option 1 or 2)**, never as the sole E-stop!

@@ -1,5 +1,11 @@
 #!/usr/bin/env python3
-"""Read-only diagnostic probe for a USB-connected ODrive board."""
+"""Read-only diagnostic probe for a USB-connected ODrive board.
+
+Note on Python/Fibre compatibility:
+  - System `odrive` (0.6.x) only talks to ODrive 0.5.x firmware.
+  - For Track A (Insecta 0.4.8-dev, legacy Fibre v0.1), run with the durable legacy venv:
+    DYLD_LIBRARY_PATH=/opt/homebrew/lib ~/.cache/insecta/odrive04-venv/bin/python3.11 tools/probe_odrive.py
+"""
 
 import sys
 import odrive
@@ -16,8 +22,8 @@ def safe_get(obj, attr, default="<n/a>"):
 
 
 def main() -> int:
-    print("Searching for ODrive over USB (timeout 8s)...")
-    odrv = odrive.find_any(timeout=8)
+    print("Searching for ODrive over USB (timeout 60s; Fibre v0.1 schema read takes ~20-25s)...")
+    odrv = odrive.find_any(timeout=60)
     if odrv is None:
         print("No ODrive found over USB.")
         return 1

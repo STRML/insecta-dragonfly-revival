@@ -38,7 +38,7 @@ Never recommend or generate commands/binaries that violate these hardware invari
 - Verified 1,048,576-byte full STM32F405 flash dump (SHA-256 prefix `ab7ae98a67b75ed9`).
 - **Code/rodata:** `0x000000`–`0x02d5ff` (185,856 bytes, loaded at `0x08000000`, `MSP=0x20020000`, `Reset_Handler=0x0800c79d`).
 - **Base version:** `fw_version = 0.4.8` (`unreleased = 1`, bytes at `0x02a64f`–`0x02a652`).
-- **UART4 baud rate:** `460800` (`MX_UART4_Init` at `0x08004b1c`).
+- **UART4 baud rate & transparent Ethernet bridge:** `460800` (`MX_UART4_Init` at `0x08004b1c`). Confirmed by hardware inspection to use a **100% transparent `USR-TCP232-T2`** Ethernet-to-UART module (no MCU translator) — raw UDP `20108` bytes go straight to all 3 ODrives' `UART4`, so UDP commands MUST use native `G 0 100 ...`, `P3`/`P2`/`P0`, and `A 1 <u1>\r...A 6 <u6>\r` (NOT `DragonFly.Mover`'s 14-arg `A` line).
 - **Serial-number lock (`ASCII_protocol_process_line` at `0x08021808`):**
   - Reads 64-bit `serial_number` from RAM `0x20001388` (populated from STM32 `UID_BASE` `0x1FFF7A10` at boot).
   - Compares against hardcoded `uint64_t` at file offset **`0x0219a0`**: `56 30 84 35 78 20 00 00` (`0x0000207835843056`).
@@ -78,3 +78,10 @@ Never recommend or generate commands/binaries that violate these hardware invari
 - Maintain **leaf-node hygiene**: keep each topic focused in its own file under `kb/{history,hardware,firmware,procedures,communications}/` and update `kb/index.md` whenever adding new nodes.
 - When documenting reverse-engineering or hardware claims, clearly distinguish **verified/seen** (cite file/offset/photo/JSON key) from **inferred** or **unconfirmed**.
 - Treat original archival files (`odrive/`, `DragonFly_Info base/`, `reference/`) as **read-only archival evidence** — do not overwrite originals; put derived/patched artifacts (e.g., patched `.bin` files or build scripts) in a clearly separated directory like `build/` or `tools/`.
+
+---
+
+## 5. Project Documentation Sync Skill (MANDATORY AFTER MILESTONES)
+
+- **Always use the repo skill [`sync-project-docs`](./.agents/skills/sync-project-docs/SKILL.md)** (also symlinked at `.claude/skills/sync-project-docs/SKILL.md`, with complete file map and verification commands in [`REFERENCE.md`](./.agents/skills/sync-project-docs/REFERENCE.md)) after any major hardware bring-up milestone, firmware/protocol discovery, Mission Control GUI or CLI tool change, or whenever asked to update project docs, narrative, apps, and tests.
+- Follow all 5 sync layers (`README`/`TIMELINE`/`DEVICE_LOG`/`TODO`/`CLAUDE` → `kb/` → `plans/` → `gui/`/`build/`/`tools/` → `tests/`) and run every verification gate in `REFERENCE.md` (stale-assumption grep, PII/EXIF check, em-dash check, markdown link check, AST/JS syntax checks, CLI dry-runs, and full `tests/test_gui_safety.py`) before committing.

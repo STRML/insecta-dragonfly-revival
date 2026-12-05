@@ -43,3 +43,15 @@ This table directly explains every symptom Sam reported over 4+ years:
    - Furthermore, `odrive/axis5-6.json` (Nov 2025) contains the exact encoder offsets and motor R/L of `axis3-4.json` (meaning `axis3-4.json` was restored onto the stock-flashed board 5–6, which won't match Motors 5–6's physical encoder offsets!).
 4. **Jon's July 2021 Calibration PDF Typo:**
    - Steps 5c and 6c of `Actuator calibration procedure - July 2021.pdf` mistakenly wrote `encoder.config.pre_calibrated = 1` twice instead of `motor.config.pre_calibrated = 1`.
+
+---
+
+## Live Post-Revival Status (December 2–5, 2026)
+
+All three `ODrive v3.6-24V` boards are now flashed with `build/insecta-0.4.8/insecta-0.4.8-unlocked-no-nvm.bin` (`185,856` bytes, 1-byte serial-lock bypass `12 d0 -> 12 e0`) and unified to identical Track A parameters (`trav_upper_lim = 140000`, `vel_limit = 204800`, `vel_ramp_rate = 460800`, `current_lim = 70 A`, `ov_trip = 25.92 V`, `brake_resistance = 0.47 Ω`; `current_max` is aligned to `75 A` though `0.4.8-dev` enforces `current_lim` at `0x0800f2a0`):
+
+| Board | Serial (hex) | Live `drive_id` | Axis 0 (`M0`) Status | Axis 1 (`M1`) Status |
+|---|---|---|---|---|
+| **Board 1–2** | `0x0000205135853056` | `120` | Axis 1: `CLOSED_LOOP`, `offset = -1539`, verified in 5-leg Ethernet `P3`/`P2` lift | Axis 2: `CLOSED_LOOP`, `offset = -3674`, verified in 5-leg Ethernet `P3`/`P2` lift |
+| **Board 3–4** | `0x0000207c35853056` | `121` *(fixed from `120`)* | Axis 3: `CLOSED_LOOP`, `offset = 3733`, verified in 5-leg Ethernet `P3`/`P2` lift | Axis 4: `CLOSED_LOOP`, `offset = -4014`, verified in 5-leg Ethernet `P3`/`P2` lift |
+| **Board 5–6** | `0x0000207835843056` | `122` | Axis 5: `CLOSED_LOOP`, `offset = 4077`, verified in 5-leg Ethernet `P3`/`P2` lift (`pos = 70000`, `Iq = 2.91 A`, `29.9 °C`) | Axis 6: Calibrated Dec 4 (`R = 0.02953 Ω`, `L = 86.28 µH`, `offset = -3638` exact match to 2023 NVM); currently parked `IDLE` (`startup_* = False`, motor plug disconnected) due to external `~0.016 Ω` Phase B–C short proven via Dec 5 `M0 ↔ M1` swap test (`M1` itself proven healthy at `6.75/6.67/6.81 A` on Axis 5) |

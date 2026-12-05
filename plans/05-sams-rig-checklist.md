@@ -2,7 +2,7 @@
 
 Take your phone, a tape measure, masking tape + Sharpie, a USB cable, and your ST-Link V2 downstairs to the rig. Knocking out everything on this single sheet gives us 100% of the missing ground truth to safely revive the rig on **either** Track A or Track B.
 
-Drop all new photos into `hardware-audit/photos/` and raw dumps into `odrive/backups/`.
+Strip EXIF/GPS before adding any public photos into `photos/` (`magick <src> -auto-orient -resize 1600x1600\> -strip -quality 84 photos/<dst>.jpg`), and keep raw dumps local in `odrive/backups/`.
 
 ---
 
@@ -15,7 +15,7 @@ Drop all new photos into `hardware-audit/photos/` and raw dumps into `odrive/bac
 
 ### B. Central Electronics Bay (Cover Removed — Most Important!)
 - [x] **P4 — Overhead photos of the open triangular electronics bay** *(captured `photos/07..11*.jpg`)*
-- [ ] **P5 — Close-up of the Ethernet-to-UART bridge PCB** (inside the PSU/Ethernet inlet housing) — **front AND back**, sharp enough to read every chip part number (`USR-TCP232-T2`, STM32, ESP32, etc.) and connector label!
+- [x] **P5 — Close-up of the Ethernet-to-UART bridge PCB** *(confirmed Dec 5, 2026: silkscreen **`USR-TCP232-T2`**, 100% transparent Ethernet-to-UART4 module with zero MCU translator; exposed bare-copper twisted UART4 splice spotted right on the `USR-TCP232-T2` JST plug next to uninsulated AC spade lugs!)*
 - [ ] **P6 — Close-up of the Ethernet/PC inlet port** on the exterior/interior of the PSU chassis (showing what cable/board it plugs into)
 - [x] **P7 — Close-up of EACH of the 3 ODrive boards** *(all 3 confirmed `24V ODRIVE V3.6`, `50W 0.5ΩJ` brake resistors, shared daisy-chained white/grey `GPIO1/GPIO2` UART4 bus)*
 - [x] **P8 — Close-up of the toroidal transformer & rectifier/capacitor banks** *(Swift Heat & Control toroidal transformer dated `14/07/21`, `1000µF 35V` cap banks, `ATE RB50 8R2 J` soft-start resistor + `0.47µF` X2 cap on Board 1–2, blue buck converter in front of Board 5–6)*
@@ -51,48 +51,17 @@ Record right here (needed to replace PeterW's wrong `1500/105/1150` placeholder 
 
 ---
 
-## Part 4 — Non-Destructive Board Readback & ST-Link Backups
+## Part 4 — Non-Destructive Board Readback *(Completed Dec 2–3, 2026)*
 
-Connect **one board at a time** (24V ON with no motion command sent, OR ST-Link 3.3V with 24V OFF):
+All three boards were probed live over USB (found on mainline `0.5.6`), flashed to Track A unlocked `0.4.8-dev` over USB DFU (`dfu-util`), and unified via `tools/track_a_configure.py` (`~/.cache/insecta/odrive04-venv`):
 
-### 1. Read live info in `odrivetool` (all 3 boards)
-Run these 5 lines in `odrivetool` for each board and paste the output back to me:
-```python
-print("serial_dec:", odrv0.serial_number, "serial_hex:", hex(odrv0.serial_number))
-print("fw:", odrv0.fw_version_major, odrv0.fw_version_minor, odrv0.fw_version_revision, odrv0.fw_version_unreleased)
-print("hw:", odrv0.hw_version_major, odrv0.hw_version_minor, odrv0.hw_version_variant)
-print("vbus:", odrv0.vbus_voltage)
-print("drive_id:", getattr(odrv0.axis0.controller.config, "drive_id", "NONE (stock fw)"))
-dump_errors(odrv0)
-```
-
-| Board | `serial_hex` | `fw` | `vbus_voltage` (idle) | `drive_id` | Any errors? |
+| Board | `serial_hex` | `fw` | `vbus_voltage` (idle) | `drive_id` | Status (Dec 5, 2026) |
 |---|---|---|---|---|---|
-| **Board 1–2** | `0x____________` | `________` | `______ V` | `____` | `________` |
-| **Board 3–4** | `0x____________` | `________` | `______ V` | `____` | `________` |
-| **Board 5–6** | **`0x0000207835843056`** ✅ | **`0.5.6`** *(mainline)* | **`20.968 V`** | `n/a` *(stock 0.5.6)* | `axis0`: `0x0` (closed-loop); `axis1`: `0x1` (detached) |
+| **Board 1–2** | **`0x0000205135853056`** ✅ | **`0.4.8-dev`** *(unlocked)* | **`21.447 V`** | **`120`** | `axis0/axis1`: `0x0` (verified in 5-leg Ethernet `P3`/`P2` lift) |
+| **Board 3–4** | **`0x0000207c35853056`** ✅ | **`0.4.8-dev`** *(unlocked)* | **`21.323 V`** | **`121`** *(fixed from `120`)* | `axis0/axis1`: `0x0` (verified in 5-leg Ethernet `P3`/`P2` lift) |
+| **Board 5–6** | **`0x0000207835843056`** ✅ | **`0.4.8-dev`** *(unlocked)* | **`21.216 V`** | **`122`** | `axis0`: `0x0` (live on Ethernet); `axis1`: calibrated `-3638`, parked `IDLE` (motor plug unplugged due to external `~0.016 Ω` Phase B–C short) |
 
-### 2. Back up all 3 boards' current JSON configs
-```sh
-mkdir -p odrive/backups
-odrivetool backup-config odrive/backups/axis1-2-current.json
-odrivetool backup-config odrive/backups/axis3-4-current.json
-odrivetool backup-config odrive/backups/axis5-6-current.json
-```
-
-### 3. Dump raw 1 MB flash from Boards 1–2 and 3–4 via ST-Link (`st-flash` on Mac!)
-```sh
-st-info --probe
-st-flash read odrive/backups/firmware-axis-12-raw.bin 0x08000000 0x100000
-st-flash read odrive/backups/firmware-axis-34-raw.bin 0x08000000 0x100000
-```
-Then run our auditor to verify everything in one command:
-```sh
-python3 tools/audit_board_dumps.py \
-  odrive/firmware-axis-56.bin \
-  odrive/backups/firmware-axis-12-raw.bin \
-  odrive/backups/firmware-axis-34-raw.bin
-```
+*(Note: All 3 boards were already running mainline `0.5.6` prior to Dec 2, so `odrive/firmware-axis-56.bin` is the sole surviving original `0.4.8-dev` dump; no `st-flash` readback of Boards 1–2 / 3–4 is needed.)*
 
 ---
 
@@ -106,20 +75,20 @@ Complete every item here before running calibration or sending live motion (`P3`
 - [ ] **Inspect, clean & reflow `P2` solder joints:** Clean flux crust around the bottom through-hole pads of header `P2` (`A`, `B`, `I`, `5V`/`3V3`, `GND`) with isopropyl alcohol; inspect closely with a loupe/phone zoom for cold joints, cracked wires, or stray whiskers/bridges, and touch up any suspect joints with fresh solder.
 - [ ] **Verify `JP1` / PCB integrity & mounting screws:** Confirm the two socket-head mounting screws sit snug (not crushing any trace) and the PCB sits flat in the red CNC pocket.
 - [ ] **Check the diametrically magnetized shaft magnet:** Before bolting the endcap onto the actuator head, confirm the small circular magnet glued to the rear of the motor shaft is still firmly bonded, centered, undamaged, and will sit ~1–2 mm directly over the `AS5047P` IC (`U1`) when closed.
-- [ ] **Re-seat red CNC endcap & test encoder counts by hand:** Bolt the endcap back on cleanly, plug in the Axis 6 encoder + motor harness, power up with Axis 6 in `IDLE`, spin the shaft/belt by hand, and verify `odrv0.axis1.encoder.shadow_count` changes smoothly (~`4096` counts per full motor revolution) and `encoder.error == 0` BEFORE running motor/encoder calibration.
-- [ ] **Re-mount Axis 6 mechanically** onto the platform/base U-joints only AFTER bench-calibrating Axis 6 horizontally (`plans/03-calibration-and-bringup-checklist.md`).
+- [x] **Re-seat red CNC endcap & bench-calibrate Axis 6:** Completed Dec 4, 2026 (`14.3 s`, `0x0` errors, `R = 0.02953 Ω`, `L = 86.28 µH`, `offset = -3638` exact match to 2023 NVM).
+- [ ] **Locate & fix Axis 6's `~0.016 Ω` Phase B–C short (power OFF!):** Proven on Axis 6's external cable/plug/motor side via Dec 5 `M0 ↔ M1` swap test (`M1` itself is 100% healthy). Unscrew Axis 6's 3-pin aviation plug backshell and inspect solder cups + motor cable exit for pinched/bridged conductors; re-verify balanced `Ia / Ib / Ic` at `10 A` on `M1`, then re-enable `axis1` startup flags.
+- [ ] **Re-mount Axis 6 mechanically** onto the platform/base U-joints only AFTER the Phase B–C short is cleared and verified balanced at `10 A`.
 
 ### B. Central Electronics Bay — Wiring & Safety Cleanup (Power OFF!)
-- [ ] **Insulate exposed bare-copper UART4 splices:** Wrap (heat-shrink or quality electrical tape + zip-tie strain relief) the bare-copper twisted white/grey `GPIO1/GPIO2` UART splices hovering directly above the ODrive PCBs on **Board 3–4** (`photos/09-board34-odrive-blue-wires-2026.jpg`) and **Board 5–6** (`photos/10-board56-odrive-brown-wires-2026.jpg`) so vibration can never drop them onto `24V`, `GND`, or MOSFETs.
+- [ ] **CRITICAL — Insulate exposed bare-copper UART4 splices (including next to AC mains!):** Wrap (heat-shrink or quality electrical tape + zip-tie strain relief) the bare-copper twisted white/grey `GPIO1/GPIO2` UART splices on the **`USR-TCP232-T2` JST plug (millimeters from uninsulated AC spade lugs!)**, **Board 3–4** (`photos/09-board34-odrive-blue-wires-2026.jpg`), and **Board 5–6** (`photos/10-board56-odrive-brown-wires-2026.jpg`) so vibration can never drop them onto AC mains, `24V`, `GND`, or MOSFETs.
 - [ ] **Double-check motor phase wire order:** Never swap any of the 3 phase wires (`M0-A/B/C` or `M1-A/B/C`) once a board has saved `pre_calibrated = True` — swapping any two phases breaks the saved encoder offset and causes runaway/error on startup.
 - [ ] **Verify all brake resistor & DC bus terminals are tight** (`50W 0.5ΩJ` on `AUX`, `DC+`/`DC-` lugs) and no stray fasteners sit near the AC soft-start resistor (`ATE RB50 8R2 J`) / `0.47µF` X2 cap on Board 1–2.
 - [ ] **Reinstall central electronics bay cover** once all 3 boards are flashed, configured, and verified.
 
 ---
 
-## Part 6 — Quick Decision After Part 1–5
+## Part 6 — Current Status & Next Actions (Dec 5, 2026)
 
-Bring those remaining measurements, Board 1–2 / 3–4 readbacks, and `audit_board_dumps.py` output back here — from that we'll immediately know:
-1. Whether Board 3–4 really has the `drive_id = 120` collision bug and what IP/config the PSU Ethernet bridge is using.
-2. Whether **Track A** (`build/insecta-0.4.8/insecta-0.4.8-board56-serial-no-nvm.bin` or `insecta-0.4.8-unlocked-no-nvm.bin`, already built & verified!) gets all 6 axes lifting on `P3`/`P2` in one afternoon.
-3. Exact dimensions & soft limits to plug into **Track B** (`build/odrive-0.5.6-24v/ODriveFirmware_v3.6-24V-0.5.6-dragonfly.bin`) whenever you're ready to go 100% open-source.
+1. **Completed:** All 3 boards flashed to Track A unlocked `0.4.8-dev` (`drive_id = 120 / 121 / 122`), `USR-TCP232-T2` transparent bridge confirmed, Board 5–6 `M0` & `M1` proven healthy, and **Axes 1–5 verified lifting/parking together on Ethernet (`en6`)** (`pos = 70000` -> `pos = 41`).
+2. **Next physical work (Power OFF!):** Locate and repair Axis 6's `~0.016 Ω` Phase B–C short (3-pin aviation plug backshell / motor cable exit) and insulate all exposed bare-copper UART4 splices (Boards 3–4, 5–6, and `USR-TCP232-T2` JST plug next to AC spade lugs).
+3. **Next live verification:** Test native `USR-TCP232-T2` UDP Heave/waves in `gui/server.py`, re-verify Axis 6 `Ia/Ib/Ic` balanced at `10 A`, re-enable Axis 6 startup flags, and run full 6-DOF `P3`/`P2` + `build/profiles/DragonFly-TrackA-Safe.Mover`. *(Track B `build/odrive-0.5.6-24v/ODriveFirmware_v3.6-24V-0.5.6-dragonfly.bin` remains ready whenever you decide to move to 100% open-source `0.5.6` — grab Part 3 tape measurements first!)*

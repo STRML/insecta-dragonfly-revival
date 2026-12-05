@@ -1,6 +1,6 @@
 # Track A: Revive the Original Insecta `0.4.8-dev` System (Fastest Path)
 
-**Goal:** Get all 6 actuators working evenly and reliably on the existing PSU housing, UDP Ethernet bridge (`255.255.255.255:20108`), and `DragonFly.Mover` — with **zero rewiring** and **zero PID-from-scratch risk** — by unlocking the dumped Insecta `0.4.8-dev` firmware and fixing the configuration bugs found across the three boards.
+**Goal:** Get all 6 actuators working evenly and reliably on the existing PSU housing, transparent **`USR-TCP232-T2`** UDP Ethernet bridge (`255.255.255.255:20108`), and **`build/profiles/DragonFly-TrackA-Safe.Mover`** (native `G 0 100 ...` + 6-line `A 1..6` framing) — with **zero rewiring** and **zero PID-from-scratch risk** — by unlocking the dumped Insecta `0.4.8-dev` firmware and fixing the configuration bugs found across the three boards.
 
 **Prerequisite:** Complete [Phase 0](./00-hardware-audit-and-bench-prep.md) (backups taken, board serial numbers recorded, bridge UART topology confirmed).
 
@@ -32,30 +32,19 @@ Using `tools/patch_insecta_fw.py` (see [04-tooling-and-automation.md](./04-tooli
 
 ---
 
-## Step A.2 — Flash Target Board(s) via ST-Link
+## Step A.2 — Flash Target Board(s) via USB DFU (or ST-Link) *(Completed Dec 2–3, 2026 on All 3 Boards)*
 
-Start with **Board 5–6** (the board currently running stock firmware):
+All three boards were found on mainline `0.5.6` and flashed cleanly over USB DFU (`odrv0.enter_dfu_mode()` + `dfu-util -d 0483:df11 -S <SERIAL> -a 0 -s 0x08000000:leave -D build/insecta-0.4.8/insecta-0.4.8-unlocked-no-nvm.bin`, no ST-Link required; `st-flash` remains an option if USB DFU is unavailable):
 
-1. Power OFF 24V; disconnect motor phase wires from Board 5–6 (keep them labeled!).
-2. Connect ST-Link V2 to Board 5–6 `J2` SWD header (`SWDIO`, `SWCLK`, `GND`, plus `3.3V` if 24V is OFF).
-3. Perform full chip erase and flash `build/insecta-0.4.8/insecta-0.4.8-unlocked-no-nvm.bin` at `0x08000000`:
-   ```sh
-   st-flash erase
-   st-flash --reset write build/insecta-0.4.8/insecta-0.4.8-unlocked-no-nvm.bin 0x08000000
-   ```
-4. Disconnect ST-Link, power ON 24V (with motors still disconnected!), connect USB, and verify in `odrivetool`:
-   - `odrv0.fw_version_major == 0`, `minor == 4`, `revision == 8`, `unreleased == 1`
-   - `odrv0.axis0.controller.config.drive_id` exists (confirms Insecta firmware booted!)
-   - `odrv0.vbus_voltage` reads ~24 V cleanly
-5. Verify UART/USB ASCII unlock with a harmless read-only query (`c8` over serial/CDC should reply `D1 T999 0 <serial_number>`, and `C 0 1` or status query should respond instead of being dropped).
-
-*(Only flash Boards 1–2 and 3–4 if Phase 0 shows their firmware differs or is corrupt; otherwise leave their working `0.4.8-dev` flash alone and only unify their JSON configs.)*
+1. Set both axes to `AXIS_STATE_IDLE (1)`, enter DFU mode, and flash the 185,856-byte NVM-stripped unlocked binary at `0x08000000`.
+2. Verify USB CDC re-enumeration (`ODrive 3_5 CDC Interface`, `460800` baud) and confirm `c8` (`D1 T999 0 <serial>`) plus serial-gated `C 8 0` / `C 8 1` (`D1 T1001 0 ...`) respond cleanly.
+3. For USB Fibre config writes on `0.4.8-dev`, use the durable legacy `odrive==0.4.12` venv (`DYLD_LIBRARY_PATH=/opt/homebrew/lib ~/.cache/insecta/odrive04-venv/bin/python3.11 tools/track_a_configure.py`) — mainline `odrive>=0.6` times out on Fibre v0.1.
 
 ---
 
-## Step A.3 — Standardize Configurations Across All Three Boards
+## Step A.3 — Standardize Configurations Across All Three Boards *(Completed Dec 2–3, 2026)*
 
-Generate clean, consistent base JSONs (`build/configs/board12-base.json`, `board34-base.json`, `board56-base.json`) where **every non-calibration parameter is identical across all 6 axes**, eliminating the lag/height mismatches found in `kb/hardware/board-inventory-and-configs.md`:
+Generated clean, unified JSONs under `build/configs/track-a-insecta-0.4.8/` (`board12-unified.json`, `board34-unified.json`, `board56-axis5-calibrated.json`) via `tools/generate_insecta_configs.py` where **every non-calibration parameter is identical across all 6 axes**, eliminating the lag/height mismatches found in `kb/hardware/board-inventory-and-configs.md`:
 
 | Parameter | Unified Target Value | Reason |
 |---|---|---|
@@ -81,9 +70,10 @@ Generate clean, consistent base JSONs (`build/configs/board12-base.json`, `board
 
 ---
 
-## Step A.4 — Bench Calibration of Board 5–6 (Corrected Procedure)
+## Step A.4 — Bench Calibration of Board 5–6 (Corrected Procedure) *(Axis 5 & Axis 6 Calibrated; Axis 6 Pending External B–C Short Fix)*
 
-For **Axis 5 (`axis0` / M0)** and **Axis 6 (`axis1` / M1)** — one at a time, actuator **mechanically disconnected, horizontal, extended ~15 cm**:
+For **Axis 5 (`axis0` / M0)** and **Axis 6 (`axis1` / M1)** — one at a time, actuator **mechanically disconnected, horizontal, extended ~15 cm**, using legacy Fibre v0.1 (`DYLD_LIBRARY_PATH=/opt/homebrew/lib ~/.cache/insecta/odrive04-venv/bin/python3.11` or `gui/server.py` Tab 3):
+*(Status as of Dec 5, 2026: Axis 5 restored `offset = 4077` and is live on Ethernet; Axis 6 passed horizontal calibration Dec 4 in `14.3 s` with `R = 0.02953 Ω`, `L = 86.28 µH`, `offset = -3638` exact match to 2023 NVM, and is parked `IDLE` with its motor plug disconnected pending repair of an external `~0.016 Ω` Phase B–C short.)*
 
 ```python
 # In odrivetool (replace axis0 with axis1 for Axis 6):
@@ -101,7 +91,7 @@ odrv0.reboot()
 
 Verify after reboot:
 - Axis performs brief index search, enters `AXIS_STATE_CLOSED_LOOP_CONTROL (8)` with `dump_errors(odrv0)` completely clean (`0`).
-- Test gentle manual move using Insecta's built-in `x 0 <pos> 500` or `P 3` / `P 2` via USB CDC serial at `460800` baud BEFORE reconnecting to the hexapod!
+- Test gentle manual move using `gui/server.py` (Detached Bench Mode `A <axis> <u16>` + `A -> P0` unlatch) or `P 3` / `P 2` via USB CDC serial at `460800` baud BEFORE reconnecting to the hexapod! *(Note: disassembly at `0x0802169c` proved `x 0 <pos> <rpm>` passes `vel_setpoint = 0`, so it echoes position without moving the shaft.)*
 
 ---
 
@@ -109,17 +99,17 @@ Verify after reboot:
 
 1. Reconnect all 3 ODrives to the internal UART bridge harnesses (keep actuators disconnected/unloaded or follow [03-calibration-and-bringup-checklist.md](./03-calibration-and-bringup-checklist.md) Gate 2 & Gate 3).
 2. Connect Ethernet cable from PC to the PSU housing.
-3. Wait **>= 25 s after PSU power-on** (automatic boot deadstop homing runs at `t = 24 s`), then run `gui/server.py` (or `tools/udp_rig_test.py` / `build/profiles/DragonFly-TrackA-Safe.Mover` with **`NUDInterval = 5` ms**, **`NUDStartTime = 10000` ms**, and **vdiv-safe tuning `100 40 50 50 0 100`** — keep `VEL_LIM = 100` because `0x0802068a vdiv.f32` makes `< 100` run FASTER, and keep `TRAVEL = 100` to match boot `P3` center!).
+3. Wait **>= 25 s after PSU power-on** (automatic boot deadstop homing runs at `t = 24 s`), then run `gui/server.py` (or `tools/udp_rig_test.py` / `build/profiles/DragonFly-TrackA-Safe.Mover` with **`NUDInterval = 5` ms**, **`NUDStartTime = 10000` ms**, vdiv-safe tuning **`G 0 100 40 50 50 0 100`**, and **native 6-line `A 1 <u1>\r...A 6 <u6>\r` framing** required by the transparent `USR-TCP232-T2` bridge — keep `VEL_LIM = 100` because `0x0802068a vdiv.f32` makes `< 100` run FASTER, and keep `TRAVEL = 100` to match boot `P3` center!).
 4. Verify:
-   - `P3\r`: All 6 actuators calibrate index, find bottom deadstop, and rise smoothly in unison to identical center height!
-   - Manual Mover sliders (Heave, Pitch, Roll, Sway, Surge, Yaw): Verify every single axis moves in the right direction and matches `Base.png` / `Platform.png` (confirming `drive_id = 120/121/122` and `DragonFly.Mover`'s key rotation!).
-   - `P2\r`: All 6 actuators retract smoothly to the parked position without tripping overvoltage or overcurrent!
+   - `P3\r`: After automatic boot index-search (`~1.5 s`) and bottom-deadstop stall homing (`t = 24 s`), `P3` rises smoothly in unison over `8.0–8.9 s` to identical center height (`pos = 70000`)! *(Verified on Axes 1–5 Dec 5, 2026: `pos = 70000`, `Iq = 2.91 A`, `29.9 °C`!)*
+   - Manual Mover / Mission Control sliders (Heave, Pitch, Roll, Sway, Surge, Yaw): Verify every single axis moves in the right direction and matches `Base.png` / `Platform.png` (confirming `drive_id = 120/121/122` and `DragonFly-TrackA-Safe.Mover`'s key rotation!).
+   - `P2\r`: All 6 actuators retract smoothly to the parked position without tripping overvoltage or overcurrent! *(Verified on Axes 1–5 Dec 5, 2026: `pos = 41`, `err = 0x0`!)*
 
 ---
 
 ## Exit Criteria for Track A
 
-- [ ] All 3 boards run Insecta `0.4.8-dev` with clean `dump_errors(odrv0)` on boot.
-- [ ] All 6 axes lift evenly on `P3` and park evenly on `P2`.
+- [x] All 3 boards run unlocked Insecta `0.4.8-dev` with unified configs (`drive_id = 120 / 121 / 122`, `trav_upper_lim = 140000`) and clean boot on Axes 1–5 (Axis 6 calibrated `offset = -3638`, parked `IDLE` pending Phase B–C short repair).
+- [ ] All 6 axes lift evenly on `P3` and park evenly on `P2` *(5 of 6 verified Dec 5, 2026; Axis 6 pending B–C short fix)*.
 - [ ] All 6 axes respond independently and accurately to FlyPT Mover pose sliders (no mirroring, no lagging axes).
 - [ ] 15-minute Assetto Corsa or sine-loop test passes with normal FET/motor/brake-resistor temperatures.

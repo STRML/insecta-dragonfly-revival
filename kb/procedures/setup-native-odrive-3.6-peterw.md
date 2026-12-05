@@ -27,14 +27,14 @@
 
 ## Step B — Flash Official ODrive 24V Firmware
 1. Check existing firmware by powering on and typing `odrv0` in `odrivetool`.
-2. Target firmware: official **`ODriveFirmware_v3.6-24V`** (`0.5.4` per PeterW's guide, or recompiled `0.5.6` with `trav_upper_lim` for `v3.6-24V`).
+2. Target firmware: official **`ODriveFirmware_v3.6-24V`** (`0.5.4` per PeterW's guide, or our verified Track B recompile `build/odrive-0.5.6-24v/ODriveFirmware_v3.6-24V-0.5.6-dragonfly.bin` with `trav_upper_lim = 34.0` turns for `v3.6-24V`).
    - **NEVER flash a `v3.6-56V` firmware onto Sam's 24V boards.**
-3. Flash via ST-Link — **perform a Full Chip Erase before flashing**.
+3. Flash via USB DFU (`dfu-util`) or ST-Link (`st-flash erase` + `st-flash write`).
 
 ---
 
-## Step C — Restore `my_config.json`
-1. Copy `my_config.json` to `my_config.json` in your working directory.
+## Step C — Restore `my_config.json` (or Track B JSON)
+1. Start from root `my_config.json` (for `0.5.4`) or our pre-generated Track B configs `build/configs/track-b-odrive-0.5.6-24v/dragonfly-056-24v-bench-safe.json` / `dragonfly-056-24v-full.json` (for `0.5.6`).
 2. Power on the ODrive and run:
    ```sh
    odrivetool restore-config my_config.json

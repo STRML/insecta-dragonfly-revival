@@ -12,7 +12,7 @@
 ## Procedure (Transcribed & Corrected)
 
 ### 1. Install `odrivetool`
-- Original PDF specified Python 3.8.6 + `pip install odrive` (for legacy `0.4.x` / `0.5.x` compatibility; use a Python 3.8–3.10 venv with `odrive==0.5.1.post0` or `0.5.4` for v3.6 boards).
+- Original PDF specified Python 3.8.6 + `pip install odrive`. On macOS for Insecta `0.4.8-dev` (legacy Fibre v0.1), the verified working environment is **Python 3.11 + `odrive==0.4.12`** at `~/.cache/insecta/odrive04-venv` (`DYLD_LIBRARY_PATH=/opt/homebrew/lib ~/.cache/insecta/odrive04-venv/bin/python3.11`; `odrive>=0.6` times out against `0.4.8-dev`).
 
 ### 2. Connect & Physically Prepare the Actuator
 - Connect USB cable to the ODrive board driving the actuator to be calibrated.

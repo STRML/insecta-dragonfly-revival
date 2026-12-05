@@ -57,9 +57,9 @@ If restoring the Insecta `0.4.8-dev` firmware onto a wiped board:
 2. **Resolve the serial-number check (either option works):**
    - **Option A (Target-board serial patch):** Read the target board's `odrv0.serial_number` via `odrivetool`, encode as 8-byte little-endian `uint64_t`, and write it to file offset `0x0219a0`.
    - **Option B (Universal unlock — 1-byte patch):** Change the 2-byte Thumb branch at file offset **`0x02181a`** from `12 d0` (`beq.n 0x08021842`) to **`12 e0`** (`b.n 0x08021842`, unconditional branch).
-3. **Flash via ST-Link** (chip erase first, flash patched 185,856-byte binary to `0x08000000`).
+3. **Flash via USB DFU or ST-Link:** On a running ODrive board, enter USB DFU (`odrv0.enter_dfu_mode()`) and flash `dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D build/insecta-0.4.8/insecta-0.4.8-unlocked-no-nvm.bin` (used on all 3 boards Dec 2–3, 2026); alternatively use ST-Link (`st-flash erase` + `st-flash write ... 0x08000000`).
 4. **Restore config & set the correct `drive_id`:**
    - Board 1–2: `drive_id = 120` (Axes 1 & 2)
-   - Board 3–4: `drive_id = 121` (Axes 3 & 4) — *Note: `odrive/axis3-4.json` currently has `120`, see [board-inventory-and-configs.md](../hardware/board-inventory-and-configs.md)!*
+   - Board 3–4: `drive_id = 121` (Axes 3 & 4) — *Note: Oct 2023 backup `odrive/axis3-4.json` had `120` (fixed to `121` on Dec 2, 2026), see [board-inventory-and-configs.md](../hardware/board-inventory-and-configs.md)!*
    - Board 5–6: `drive_id = 122` (Axes 5 & 6)
 5. **Calibrate disconnected actuators** (horizontal, extended ~10 cm), set BOTH `encoder.config.pre_calibrated = True` AND `motor.config.pre_calibrated = True`, then `odrv0.save_configuration()` in IDLE state.

@@ -15,7 +15,7 @@
     │  UDP broadcast 255.255.255.255:20108 (5 ms interval)
     │  (or Serial 460800 8N1)
     ▼
-[PSU Housing Bridge: Ethernet-to-UART (likely USR-TCP232-T2 / MCU splitter)]
+[PSU Housing Bridge: USR-IOT USR-TCP232-T2 (100% transparent Ethernet-to-UART)]
     │  UART4 @ 460,800 baud (GPIO1/GPIO2, white JST harnesses)
     ▼
 [3× ODrive v3.6-24V Boards]
@@ -24,11 +24,13 @@
     └── Board 5–6 (drive_id = 122) -> Axis 5 (M0) & Axis 6 (M1)
 ```
 
-> **Note:** Port `20108` is the factory default UDP/TCP port of **USR-IOT `USR-TCP232-T2`** Ethernet-to-UART modules. A small green PCB with UART harness wires is visible inside Sam's PSU housing in `photos/06-toroidal-psu-and-bridge-2023.jpg`.
+> **Verified on hardware (Dec 5, 2026):** Direct inspection of the green PCB inside Sam's PSU housing confirmed silkscreen **`USR-TCP232-T2`** with zero intervening microcontroller translator. Raw UDP datagrams sent to `255.255.255.255:20108` pass straight through to all 3 ODrives' `UART4` at `460,800` baud!
+> - That means Sam's pre-July 2021 `0.4.8-dev` rig expects **Layer 2 native ODrive UART4 ASCII directly over UDP `20108`**: `G 0 100 <accel> <gain> <resp> <rpm_g> <travel>\r`, `P3\r`/`P2\r`/`P0\r`, and `A 1 <u1>\rA 2 <u2>\r...A 6 <u6>\r` (in one atomic 60-byte datagram).
+> - The 14-arg `A <a1..a6> ...` string in `DragonFly.Mover` (Layer 1 below) was for a later MCU-translated bridge and is silently dropped by `0.4.8-dev`'s `sscanf("A %u %f")` parser because `a1` (`32767`) does not match `1..6` (`P3`/`P2` still worked because `sscanf("P %u")` accepts no-space `P3`/`P2`).
 
 ---
 
-## Layer 1: PC-to-Rig Protocol (UDP Port 20108 / Serial 460800)
+## Layer 1: Legacy MCU-Translated Protocol (Ignored by Sam's Transparent `USR-TCP232-T2`)
 
 Documented in `DragonFly-Odrive_Based-input-protocol.txt` and `DragonFly.Mover` (line-terminated with `<13>` = `\r`):
 
@@ -56,7 +58,7 @@ Documented in `DragonFly-Odrive_Based-input-protocol.txt` and `DragonFly.Mover` 
 
 Reverse-engineered directly from the jump table at `0x08021854` (`'A'`..`'x'`). Optional trailing checksum `*<xor>` is supported (`0x080217c4`–`0x08021840`), and `;` starts a comment.
 
-**All commands except `c8` require `serial_number` to match the hardcoded board serial (`0x0000207835843056` on Axis 5–6).**
+**On unmodified factory firmware, all commands except `c8` require `serial_number` to match the hardcoded board serial (`0x0000207835843056` on Axis 5–6).** Flashing `build/insecta-0.4.8/insecta-0.4.8-unlocked-no-nvm.bin` (`0x02181a: 12 d0 -> 12 e0`) removes that lock across all boards.
 
 | Command Format | Handler Address | Behavior (Seen in Disassembly) |
 |---|---|---|

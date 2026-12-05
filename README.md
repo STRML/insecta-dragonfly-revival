@@ -23,18 +23,19 @@ Disassembling it - and diffing the binary function-by-function against stock ODr
 
 1. **Why boards couldn't be cloned:** `ASCII_protocol_process_line()` at `0x08021808` compares the STM32's 64-bit hardware `serial_number` against a literal baked into flash at `0x0219a0`. On a mismatch, USB `odrivetool` still works, while every motion command over UART is silently dropped.
 2. **Why the rig lifted unevenly and lagged for years:** The three boards shipped with conflicting configs - Board 1-2 and Board 3-4 both had `drive_id = 120`, Board 3-4 and 5-6 were capped at `vel_limit = 10000` (20x slower than Board 1-2's `204800`), and Board 5-6 had `trav_upper_lim = 177000` (+26% taller than `140000` on Axes 1-4).
-3. **Why Board 5-6 stopped responding to the rig:** I had flashed mainline ODrive `0.5.6` onto it in 2024 while trying to recover it, which wiped Insecta's `460800`-baud `P2`/`P3`/`A`/`G` UART4 handler. Live USB probing on December 2, 2026 confirmed Board 5-6 is still alive at `20.97 V`, with `axis0` healthy in `CLOSED_LOOP_CONTROL` and `axis1` waiting on its detached `AS5047P` magnetic encoder endcap.
-4. **Bugs inside Insecta's `0.4.8-dev` firmware itself:** Diffing `firmware-axis-56.bin` against stock `fw-v0.4.8` turned up an inverted `vdiv.f32` velocity limit (`0x0802068a`, where `40%` runs 2.5x faster than `100%`), a `P 3` sign bug that drives upward into the upper stop if called above `1.2x` center (`0x08010364`), unreachable overvoltage fault code (`0x0800e2ec`), a `P 1` soft-stop that permanently crushes `vel_limit` to `~1980 counts/s` (`0x080104b6`), and a 150 ms `charge_pump` latch that freezes motion until `P 0`/`P 3`. Full address-by-address diff: **[kb/firmware/insecta-vs-stock-odrive-0.4.8.md](kb/firmware/insecta-vs-stock-odrive-0.4.8.md)**.
+3. **Why Board 5-6 stopped responding to the rig:** I had flashed mainline ODrive `0.5.6` onto it in 2024 while trying to recover it, which wiped Insecta's `460800`-baud `P2`/`P3`/`A`/`G` UART4 handler. Live USB probing on December 2, 2026 confirmed Board 5-6 is alive at `20.97 V`, and flashing unlocked `0.4.8-dev` brought Axes 1-5 straight back to synchronized Ethernet `P3`/`P2` lifts.
+4. **Bugs inside Insecta's `0.4.8-dev` firmware itself:** Diffing `firmware-axis-56.bin` against stock `fw-v0.4.8` turned up an inverted `vdiv.f32` velocity limit (`0x0802068a`, where `40%` runs 2.5x faster than `100%`), a `P 3` sign bug that drives upward into the upper stop if called above `1.2x` center (`0x08010364`), unreachable overvoltage fault code (`0x0800e2ec`), a `P 1` soft-stop that permanently crushes `vel_limit` to `~1980 counts/s` (`0x080104b6`), and a 150 ms `charge_pump` latch that freezes motion until `A -> P 0` (or `P 2`/`P 3`). Full address-by-address diff: **[kb/firmware/insecta-vs-stock-odrive-0.4.8.md](kb/firmware/insecta-vs-stock-odrive-0.4.8.md)**.
+5. **Why `DragonFly.Mover`'s 14-arg `A` line was ignored over Ethernet:** Close-up photos inside the PSU bay confirmed the green Ethernet bridge PCB is a **100% transparent `USR-TCP232-T2`** with zero microcontroller translator. UDP `20108` bytes hit all three ODrives' `UART4` raw (`460,800` baud), so commands must use native `G 0 100 ...`, `P3`/`P2`/`P0`, and 6-line `A 1 <u1>\r...A 6 <u6>\r` batches.
 
 Read the full story in **[TIMELINE.md](TIMELINE.md)**.
 
 ## Hardware architecture
 
 ```
-[PC: FlyPT Mover / test script]
-        |  UDP broadcast 255.255.255.255:20108 (ASCII: P3, P2, A ...)
+[PC: Mission Control / FlyPT Mover / test script]
+        |  UDP broadcast 255.255.255.255:20108 (native UART4 ASCII: G 0 100 ..., P3/P2/P0, A 1..6)
         v
-[PSU housing Ethernet-to-UART bridge]
+[USR-TCP232-T2 transparent Ethernet-to-UART bridge (zero MCU translator)]
         |  Shared daisy-chained UART4 @ 460,800 baud (GPIO1/GPIO2 JST splices)
         +---------------------------+---------------------------+
         v                           v                           v
@@ -47,6 +48,7 @@ Read the full story in **[TIMELINE.md](TIMELINE.md)**.
 | Subsystem | Verified spec | Evidence |
 |---|---|---|
 | Motor drivers | 3x `24V ODRIVE V3.6` (STM32F405RGT6, `50W 0.5 Ohm` brake resistors) | Board silkscreen (`photos/08..11`), live `odrivetool` probe |
+| Ethernet bridge | **`USR-TCP232-T2`** transparent Ethernet-to-UART4 (`UDP 20108` -> `460,800` baud) | Central bay PCB silkscreen inspection (Dec 5, 2026) |
 | Power supply | Custom toroidal transformer (`14/07/21`) + axial diode bus + `1000 uF 35V` cap banks + `8.2 Ohm` AC soft-start | `20.97 V` live bus reading on Board 5-6 |
 | Motors | Carbon-sleeved BLDC outrunners, offset enclosed belt head, `4` pole pairs, `R ~ 0.031 Ohm`, `L ~ 89 uH` | `axis1-2.json`, Sector 11 NVM, live calibration |
 | Encoders | Genuine ams `AS5047P-TS_EK_AB` V5.0 magnetic rotary encoders (`4096 CPR` ABI + index) | `photos/14-as5047p-magnetic-encoder-endcap-2026.jpg` |
@@ -109,8 +111,10 @@ Both firmware tracks are built and verified in this repo:
 - [x] Flashed all 3 boards to unlocked Insecta `0.4.8-dev` (`12 d0 -> 12 e0`) over USB DFU and verified live on silicon (`C 8 0` / `C 8 1` answered on Boards 1-2 and 3-4 despite different STM32 serials)
 - [x] Unified configs (`drive_id` `120`/`121`/`122`, `trav_upper_lim = 140000`, `vel_limit = 204800`) and verified index-search + closed-loop hold with zero errors on **5 of 6 axes** (Axes 1-5)
 - [x] Diffed `firmware-axis-56.bin` function-by-function against stock ODrive `fw-v0.4.8` ([insecta-vs-stock-odrive-0.4.8.md](kb/firmware/insecta-vs-stock-odrive-0.4.8.md)), documented 5 firmware bugs, and hardened the local Mission Control GUI (`gui/`) + stateful safety fuzzer (`tests/test_gui_safety.py`) around them
-- [ ] Clean/reflow Axis 6's `AS5047P` endcap solder joints, insulate exposed UART splices, and bench-calibrate Axis 6 horizontally
-- [ ] Reattach Axis 6 and run first synchronized `P3`/`P2` 6-DOF lift over Ethernet
+- [x] Calibrated Axis 6 horizontally (`14.3 s`, `offset = -3638` exact match to 2023 NVM, `R = 0.02953 Ohm`, `L = 86.28 uH`), ran the first synchronized 5-leg `P3` lift (`pos = 70000`) & `P2` park over Ethernet (`en6`), and isolated Axis 6's `~0.016 Ohm` Phase B-C short to its external cable/plug/motor via an `M0 <-> M1` plug swap test (proving Board 5-6 `M0` & `M1` 100% healthy)
+- [x] Confirmed the PSU Ethernet bridge is a transparent **`USR-TCP232-T2`** (zero MCU translator) and updated `gui/server.py`, `tools/udp_rig_test.py`, `build/profiles/DragonFly-TrackA-Safe.Mover`, and `tests/test_gui_safety.py` to send native `G 0 100 ...` + atomic 6-line `A 1..6` batches with `A -> P0` unlatch and macOS `IP_BOUND_IF` (`en6`) pinning
+- [ ] Locate and repair Axis 6's `~0.016 Ohm` Phase B-C short (3-pin aviation plug backshell / motor cable exit) and insulate exposed bare-copper UART4 splices (Boards 3-4, 5-6, and `USR-TCP232-T2` JST plug)
+- [ ] Test live UDP Heave/waves over the transparent `USR-TCP232-T2` bridge, re-enable Axis 6 startup, and run full 6-DOF motion + FlyPT Mover verification
 
 Full bench-by-bench record in **[DEVICE_LOG.md](DEVICE_LOG.md)**.
 
@@ -134,4 +138,4 @@ Full bench-by-bench record in **[DEVICE_LOG.md](DEVICE_LOG.md)**.
 - Disconnect actuators and lay them horizontal before running `AXIS_STATE_FULL_CALIBRATION_SEQUENCE`. `15 mm` pitch ballscrews back-drive under gravity and the upper platform will drop if uncribbed.
 - Never swap motor phase wires after saving `pre_calibrated = True`.
 - Insecta's July 2021 calibration PDF has a copy-paste typo in steps 5c and 6c that sets `encoder.config.pre_calibrated = 1` twice instead of setting both `encoder.config.pre_calibrated` and `motor.config.pre_calibrated`. Use the corrected sequence in [kb/procedures/calibration-insecta-2021.md](kb/procedures/calibration-insecta-2021.md).
-- Check the daisy-chained `GPIO1/GPIO2` UART4 splices above the ODrive PCBs for bare copper before powering motion.
+- Check the daisy-chained `GPIO1/GPIO2` UART4 splices above the ODrive PCBs and on the `USR-TCP232-T2` JST plug (right next to uninsulated AC spade lugs) for bare copper before powering motion.

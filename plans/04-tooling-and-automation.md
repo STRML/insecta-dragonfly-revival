@@ -19,18 +19,18 @@ Rather than doing error-prone hex editing, manual JSON tweaking, or blind serial
 
 ---
 
-## Tool 2: `tools/audit_board_dumps.py` (Phase 0 Binary & NVM Comparator)
+## Tool 2: `tools/audit_board_dumps.py` (Binary & Sector 11 NVM Auditor)
 
-**Purpose:** Once Boards 1–2 and 3–4 are dumped via `st-flash read`, automatically:
-1. Byte-diff the code region (`0x000000`–`0x02d600`) across all 3 boards to prove the ONLY difference is the 8-byte serial at `0x0219a0`.
-2. Decode the latest Sector 10/11 NVM record from each dump into a clean JSON/table (including `drive_id`, `trav_upper_lim`, `encoder.offset`, `motor R/L`, `vel_limit`).
+**Purpose:** Compare raw 1 MB STM32F405 dumps (`odrive/firmware-axis-56.bin` or future ST-Link/DFU readbacks):
+1. Byte-diff the code region (`0x000000`–`0x02d600`) across dumps (e.g. verifying `0` diffs on Board 5–6's Dec 4 DFU readback or checking that only the 8-byte serial at `0x0219a0` differs between factory boards).
+2. Decode the latest Sector 10/11 NVM record from a dump into a clean JSON/table (`drive_id`, `trav_upper_lim`, `encoder.offset`, `motor R/L`, `vel_limit`).
 
 ---
 
 ## Tool 3: `tools/generate_insecta_configs.py` (Track A Unified Config Generator)
 
-**Purpose:** Generate clean, diffable JSON configs for Boards 1–2, 3–4, and 5–6:
-- Sets uniform `trav_upper_lim`, `vel_limit`, `vel_ramp_rate`, `current_cont/peak`, `current_max = 75.0`, `rpm_gain`, `dc_bus_overvoltage_trip_level = 25.92`.
+**Purpose:** Generate clean, diffable JSON configs under `build/configs/track-a-insecta-0.4.8/` for Boards 1–2, 3–4, and 5–6:
+- Sets uniform `trav_upper_lim = 140000`, `vel_limit = 204800`, `vel_ramp_rate = 460800`, `current_cont/peak = 40/70 A`, `current_lim = 70 A`, `rpm_gain`, `dc_bus_overvoltage_trip_level = 25.92 V` *(note: `current_max` is also aligned to `75.0` for cleanliness, though `0.4.8-dev` uses `current_lim` at `0x0800f2a0`)*.
 - Sets per-board `drive_id` (`120`, `121`, `122`).
 - Supports `--bench-safe` flag (caps `vel_limit` and `current_lim` low for initial Gate 2/3 testing) and `--preserve-calibration <json>` (retains existing motor R/L & encoder offsets for untouched boards).
 
@@ -39,8 +39,8 @@ Rather than doing error-prone hex editing, manual JSON tweaking, or blind serial
 ## Tool 4: `tools/udp_rig_test.py` (Safe Interactive UDP & Serial Bench Tester)
 
 **Purpose:** Send single, explicit, rate-limited commands without launching full FlyPT Mover:
-- **Track A UDP mode (`255.255.255.255:20108`):** `p3`, `p2`, `center` (all 6 axes `32767` with vdiv-safe tuning `100 40 50 50 0 100`), single-axis nudge (`--axis 5 --delta +1000`), and instant `Ctrl-C` → sends `P2\r` park!
-- **Track A USB CDC / UART mode (`460800` baud):** Send `c8` (read serial), `C 0 1` (read telemetry), `x 0 <pos> 500` (gentle single-motor bench test).
+- **Track A UDP mode (`255.255.255.255:20108` over transparent `USR-TCP232-T2`, supports `--iface en6` macOS `IP_BOUND_IF`):** `p3` (`G 0 100 40 50 50 0 100\rP3\r`), `p2`, `center` / `nudge` (`G 0` + atomic 6-line `A 1..6` + `20 ms` + `P0` unlatch, then `>= 5 ms` streaming), and instant `Ctrl-C` → sends `P2\r` park! Supports `--dry-run` for zero-hardware wire verification.
+- **Track A USB CDC / UART mode (`460800` baud):** `c8`, `c80` (`C 8 0`), `c81` (`C 8 1`), `c70` (`C 7 0`), `c71` (`C 7 1`), `p3`, `p2`, and `move` (uses native `G 0` + `A <axis> <u16>` + `P 0` because firmware `x` at `0x0802169c` sets `vel_setpoint = 0` and cannot move the shaft).
 - **Track B native ODrive ASCII mode (`115200` baud):** Send `r vbus_voltage`, `r axis0.error`, and clamped `p 0 <turns>` steps with hard software ceiling check (`<= 34.0` turns).
 
 ---
@@ -48,3 +48,11 @@ Rather than doing error-prone hex editing, manual JSON tweaking, or blind serial
 ## Tool 5: `tools/build_odrive_056_24v.py` (Track B Reproducible `v3.6-24V` Firmware Builder)
 
 **Purpose:** Standalone, zero-`tup` Python builder that unpacks `ODriveFirmware-0.5.6-MODIFIED-SRC.tar.gz`, compiles all 95 translation units in parallel with `arm-none-eabi-gcc`/`g++` using `-DHW_VERSION_MAJOR=3 -DHW_VERSION_MINOR=6 -DHW_VERSION_VOLTAGE=24`, sets default `trav_upper_lim = 34.0f` (510 mm @ 15 mm pitch), and **fails the build** if `vbus_sense_adc_cb` in the output ELF does not match `v3.6-24V`'s `11.0f` voltage-divider constant (`0x3c113333`) — making it impossible to accidentally flash a `56V` build!
+
+---
+
+## Tool 6: Live Bring-Up & Inspection Utilities (`probe_odrive.py`, `probe_eth_bridge.py`, `track_a_configure.py`)
+
+- **`tools/probe_odrive.py`:** Read-only USB ODrive probe (serial, `hw_version`, `fw_version`, `vbus_voltage`, motor/encoder calibration, error dump).
+- **`tools/probe_eth_bridge.py`:** Ethernet interface & UDP `20108` / USR-IOT discovery probe.
+- **`tools/track_a_configure.py`:** Legacy Fibre v0.1 (`~/.cache/insecta/odrive04-venv`) configurator for Track A `0.4.8-dev` boards (`--safe-idle-boot`, `--test-index`, `--enable-startup`, `--save`).

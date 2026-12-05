@@ -171,7 +171,7 @@ Traced from `P 3` handler (`0x08020ac2`–`0x08020b68`) and `Controller::update`
 - **What happens if `A` frames arrive DURING `P 3`:**
   - `A` (`0x08020d38`) ONLY checks `deadstop_calibrate`, **NOT** `lift_state == 1.0f`!
   - An early `A` frame immediately **hijacks** the axis out of `P 3` (`control_mode = 3`) into `control_mode = 2` (VELOCITY) at full `vgain * pos_err` + `current_ff`, aborting the gentle `0.2 * target` lift.
-  - Because `gui/server.py`'s `6.0 s` lockout expires **2–3 seconds early** (at `t = 6.0 s` the rig is still `~2.7%` = `760–1,900 counts` below center), any immediate pose/wave command hijacks the tail of `P 3`.
+  - Because `gui/server.py` previously used a `6.0 s` lockout that expired **2–3 seconds early** (at `t = 6.0 s` the rig is still `~2.7%` = `760–1,900 counts` below center), any immediate pose/wave command hijacked the tail of `P 3` (since raised to `10.0 s`).
 - **CRITICAL SIGN BUG — Issuing `P 3` while `pos_estimate > 1.2 * target`:**
   - If `pos_estimate > 1.2 * target` (e.g., rig is lifted at `heave > 0`, or lifted at `travel = 100%` and `P 3` is re-issued at `travel = 40%`), then `p_vel = (target - pos_estimate) * pos_gain` is **negative** with `|p_vel| > 0.2 * target`.
   - Because `0x08010364` compares magnitudes without copying sign, `vel_des` stays **`+0.2 * target` (POSITIVE — UPWARD)**, driving the actuator **AWAY from center straight into the upper travel limit (`trav_upper_lim + 200`)**!
@@ -287,7 +287,7 @@ Applies to **both** `axis0` and `axis1` (`%u` is ignored):
 
 ## 5. Actionable Firmware-vs-`gui/server.py` Mismatches
 
-> **Status:** Every P0 and P1 mismatch below was fixed in commit `4b30704` (`gui/server.py`, `gui/app.js`, `gui/index.html`, `build/profiles/DragonFly-TrackA-Safe.Mover`) and verified by the 20-test / 1,600-step stateful safety suite (`tests/test_gui_safety.py`). The table below preserves the original audit findings for reference.
+> **Status:** Every P0 and P1 mismatch below was fixed in commit `4b30704` (`gui/server.py`, `gui/app.js`, `gui/index.html`, `build/profiles/DragonFly-TrackA-Safe.Mover`) and verified by the stateful safety suite (`tests/test_gui_safety.py`). On Dec 5, 2026, direct hardware inspection also resolved the PSU bridge question in row 1 below: the bridge is a 100% transparent **`USR-TCP232-T2`**, so `gui/server.py` now pins `G 0 100 ...` and sends native atomic 6-line `A 1..6` batches directly over UDP `20108` as well. The table below preserves the original pre-fix audit findings for reference.
 
 Every mismatch below was verified directly against `gui/server.py` (pre-`4b30704`) and the disassembly above:
 

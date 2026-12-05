@@ -1,8 +1,8 @@
 # Track B: Open-Source ODrive `0.5.6` (`v3.6-24V`) Liberation Plan
 
-**Goal:** Permanently eliminate Insecta's closed binary black box (`0.4.8-dev`) and mystery bridge board by migrating all three `ODrive v3.6-24V` controllers onto **open-source ODrive `0.5.6`** (recompiled from `chiarelloa`'s modified source for `v3.6-24V`), driven by modern **FlyPT Mover `3.7+`** over EMI-immune serial/Ethernet.
+**Goal:** Permanently eliminate Insecta's closed binary black box (`0.4.8-dev`) and single shared `460,800`-baud `UART4` bus (`USR-TCP232-T2`) by migrating all three `ODrive v3.6-24V` controllers onto **open-source ODrive `0.5.6`** (recompiled from `chiarelloa`'s modified source for `v3.6-24V`), driven by modern **FlyPT Mover `3.7+`** over EMI-immune per-board serial/Ethernet.
 
-**Recommended timing:** Execute **after Track A** proves all 6 actuators/boards/PSU are healthy — OR go straight here if the internal Ethernet/UART bridge board turns out to be dead during Phase 0.
+**Recommended timing:** Execute **after Track A** finishes proving all 6 actuators/boards/PSU under full 6-DOF load (the PSU's single `USR-TCP232-T2` bridge is already confirmed healthy and working on Track A).
 
 ---
 
@@ -20,31 +20,18 @@
 
 ---
 
-## Step B.1 — Recompile `ODriveFirmware-0.5.6` for `v3.6-24V` on This Mac
+## Step B.1 — Recompile `ODriveFirmware-0.5.6` for `v3.6-24V` *(Already Built & Verified in `build/odrive-0.5.6-24v/`)*
 
-We already have `arm-none-eabi-gcc`, `arm-none-eabi-objcopy`, `st-flash`, and `openocd` installed via Homebrew!
+`tools/build_odrive_056_24v.py` automates the entire zero-`tup` cross-compile using Homebrew `arm-none-eabi-gcc`/`arm-none-eabi-objcopy` and has already produced verified binaries:
+- `build/odrive-0.5.6-24v/ODriveFirmware_v3.6-24V-0.5.6-dragonfly.bin`
+- `build/odrive-0.5.6-24v/ODriveFirmware_v3.6-24V-0.5.6-dragonfly.hex`
 
-1. Unpack `ODriveFirmware-0.5.6-MODIFIED-SRC.tar.gz` (from `odrive/wip-6dof-odrive-firmware.zip`) into a build workspace (e.g., `build/odrive-0.5.6-src/`).
-2. Edit `Firmware/tup.config`:
-   ```ini
-   CONFIG_BOARD_VERSION=v3.6-24V
-   CONFIG_DEBUG=false
-   CONFIG_DOCTEST=false
-   CONFIG_USE_LTO=false
-   ```
-3. Audit/adjust default travel limits in `Firmware/MotorControl/controller.hpp`:
-   ```cpp
-   float trav_lower_lim = 0.0f;
-   float trav_upper_lim = 34.0f;  // 34 turns * 15 mm/turn = 510 mm safe stroke for Dragonfly
-   ```
-4. **Verify the two community safety patches are active:**
-   - `communication/ascii_protocol.cpp:145-150`: clamps every `p <motor> <pos>` command to `[trav_lower_lim, trav_upper_lim]`.
-   - `MotorControl/axis.cpp:157`: `if (min_endstop_.config_.enabled && min_endstop_.rose() && !(current_state_ == AXIS_STATE_HOMING) && homing_.is_homed)` (future-proof if optical endstops are ever added).
-5. **Optional Phase B.1b Enhancement (Zero-Hardware Stall Homing):**
-   - Because Dragonfly has **no physical endstop switches**, stock `0.5.6` relies on manually powering on with all actuators fully retracted (position `= 0`).
-   - If desired later, we have full C++ source to add a clean `run_deadstop_homing()` option (slow downward velocity `-0.5 turn/s`, detect `abs(Iq_measured) > 25 A` for 150 ms, lift off `+0.1 turn`, zero encoder — mirroring Insecta's `dead_current`/`dead_lift` logic in transparent open-source C++!).
-6. Build using `tup` (install `brew install tup` or build via Docker image / Makefile) to generate `build/ODriveFirmware_v3.6-24V-0.5.6-dragonfly.hex` and `.elf`.
-7. **Post-build sanity check before flashing:** Verify compiled ELF symbols/strings confirm `v3.6-24V` voltage divider (`VBUS_S_DIVIDER_RATIO = 11.0f`, NOT `19.0f` for 56V!).
+What `tools/build_odrive_056_24v.py` builds and verifies automatically:
+1. Unpacks `ODriveFirmware-0.5.6-MODIFIED-SRC.tar.gz` (from `odrive/wip-6dof-odrive-firmware.zip`) and compiles all 95 translation units in parallel with `-DHW_VERSION_MAJOR=3 -DHW_VERSION_MINOR=6 -DHW_VERSION_VOLTAGE=24`.
+2. Sets Dragonfly-safe default soft travel limits in `Firmware/MotorControl/controller.hpp` (`trav_lower_lim = 0.0f`, `trav_upper_lim = 34.0f` turns = `510 mm` @ `15 mm/turn`).
+3. Preserves both community safety patches (`communication/ascii_protocol.cpp:145-150` clamping `p <motor> <pos>` to `[trav_lower_lim, trav_upper_lim]`, and `MotorControl/axis.cpp:157` endstop homing check).
+4. **Post-build voltage-divider guard:** Disassembles `vbus_sense_adc_cb` in the compiled ELF and **fails the build** unless the `v3.6-24V` `11.0f` voltage-divider constant (`0x3c113333`) is present (making it impossible to accidentally emit a `56V` image).
+5. **Optional Phase B.1b Enhancement (Zero-Hardware Stall Homing):** Because Dragonfly has **no physical endstop switches**, stock `0.5.6` relies on powering on fully retracted (`pos = 0`). With full C++ source compiling cleanly locally, a clean `run_deadstop_homing()` routine can be added later if desired.
 
 ---
 
@@ -54,7 +41,7 @@ ODrive v3.6 direct USB is notorious for EMI dropouts under 60–70 A PWM switchi
 
 | Option | Hardware Needed | Pros | Cons |
 |---|---|---|---|
-| **Option 1 (Recommended): 3× `USR-TCP232-T2` Ethernet-to-UART + Small 5-Port Switch** | 3× ~$10 USR-TCP232-T2 modules + 5V supply + unmanaged Ethernet switch (same architecture as `chiarelloa` thread 19828) | **Complete galvanic/EMI immunity**, single CAT5 cable to PC, `2 ms` rock-solid streaming, direct `UART A` (`GPIO1/GPIO2`) @ `115200` or `460800` baud | Small wiring harness to build inside PSU bay |
+| **Option 1 (Recommended): 3× `USR-TCP232-T2` Ethernet-to-UART + Small 5-Port Switch** | 2 additional ~$10 `USR-TCP232-T2` modules (1 is already inside the PSU housing!) + 5V supply + unmanaged Ethernet switch (same architecture as `chiarelloa` thread 19828) | **Complete galvanic/EMI immunity**, single CAT5 cable to PC, `2 ms` rock-solid streaming, direct `UART A` (`GPIO1/GPIO2`) @ `115200` or `460800` baud | Small wiring harness to split the shared UART4 daisy-chain inside PSU bay |
 | **Option 2: Direct USB with ADuM3160 USB Isolators + Ferrite Cables** | 3× USB isolators + shielded ferrite-choked USB cables + powered hub | Fastest to test on the bench; also gives live `odrivetool` access | More clutter; still slightly more EMI-sensitive than Ethernet |
 | **Option 3: WYBO Controller (`Will974` / `wybosimu.com`)** | Raspberry Pi + WYBO software | Turnkey Web UI, Ethernet/Wi-Fi bridge, native ODrive 0.5.6 support | Adds third-party Pi controller layer |
 
@@ -64,8 +51,8 @@ ODrive v3.6 direct USB is notorious for EMI dropouts under 60–70 A PWM switchi
 
 Follow [kb/procedures/setup-native-odrive-3.6-peterw.md](../kb/procedures/setup-native-odrive-3.6-peterw.md) on **one board (2 actuators disconnected & horizontal)** before touching the other two:
 
-1. Full chip erase + flash `ODriveFirmware_v3.6-24V-0.5.6-dragonfly.hex` via ST-Link (`st-flash`).
-2. Restore Sam's adapted `0.5.6` JSON (derived from `my_config.json` with `trav_lower_lim = 0.0`, `trav_upper_lim = 34.0`, `vel_limit = 50.0` turns/s initially, `input_mode = 3` [`INPUT_MODE_POS_FILTER`] with `input_filter_bandwidth = 10–20 Hz` for smooth motion, and `startup_homing = False`).
+1. Flash `build/odrive-0.5.6-24v/ODriveFirmware_v3.6-24V-0.5.6-dragonfly.bin` via USB DFU (`dfu-util -d 0483:df11 -a 0 -s 0x08000000:leave -D ...`) or ST-Link (`st-flash erase` + `st-flash write`).
+2. Restore Sam's pre-generated Track B `0.5.6` JSON (`build/configs/track-b-odrive-0.5.6-24v/dragonfly-056-24v-bench-safe.json` for initial bench bring-up, then `dragonfly-056-24v-full.json` once PIDs are verified — derived from `my_config.json` with `trav_lower_lim = 0.0`, `trav_upper_lim = 34.0`, `input_mode = 3` [`INPUT_MODE_POS_FILTER`], and `startup_homing = False`).
 3. Calibrate `axis0` (M0) and `axis1` (M1) separately:
    - `AXIS_STATE_IDLE` → `AXIS_STATE_FULL_CALIBRATION_SEQUENCE` → verify `dump_errors(odrv0)` is clean → set `encoder.config.pre_calibrated = True` AND `motor.config.pre_calibrated = True` → `save_configuration()`.
 4. Verify index-search direction on power-up (must move **outward / extending**, never into the bottom hard stop; flip `calibration_lockin.accel` sign if backwards).

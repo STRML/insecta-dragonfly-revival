@@ -17,8 +17,9 @@ Enforced backend safety & security invariants:
      live output) + single writer when `proxy_forward=True` + gain floor >= 10 (prevents gain=0 drop).
   6. Correct arm/bench hold-position semantics: re-arming or unchecking Detached Bench Mode while
      lifted holds current `output_axes_u16` cleanly instead of snapping to stale `pose`.
-  7. P3 Lift 6 s homing lockout cannot be bypassed via Freeze -> Resume; P0 Resume forbidden from
-     PARKED/ESTOPPED; Pose edits forbidden while PAUSED.
+  7. P3 Lift 10 s settle lockout cannot be bypassed via Freeze -> Resume; P0 Resume forbidden from
+     PARKED/ESTOPPED; Pose edits forbidden while PAUSED; UDP uses native USR-TCP232-T2 UART4 framing
+     (`G 0 100 ...`, atomic 6-line `A 1..6`, `A -> 20ms -> P0` unlatch) pinned via macOS IP_BOUND_IF.
   8. Fibre calibration guarded by Detached Bench Mode + parked rig + sibling-axis IDLE check +
      serial-pinned E-STOP abort + launch-race generation lock + Dead-Man Watchdog coverage.
 """
@@ -917,6 +918,45 @@ class RigController:
 
         return False, replies
 
+    def send_udp_batch(self, lines: list[str], quiet: bool = True,
+                       require_epoch: int | None = None) -> bool:
+        """
+        Send multiple CR-terminated native ODrive UART4 ASCII commands as ONE atomic UDP datagram
+        through the transparent USR-TCP232-T2 Ethernet-to-UART bridge (avoids overflowing the
+        bridge's small embedded UDP rx queue while keeping every line strictly validated).
+        """
+        cleaned = [_validate_ascii_line(ln) for ln in lines if ln]
+        if not cleaned:
+            return True
+        payload = ("\r".join(cleaned) + "\r").encode("ascii")
+        with self.lock:
+            tr = self.transport
+            udp_dest = (self.udp_target_ip, self.udp_port)
+            if require_epoch is not None and self._tx_epoch != require_epoch:
+                return False
+        if not quiet:
+            self.log_wire("TX", f"[{tr}] {' ; '.join(cleaned)}")
+        if tr == "sim":
+            return True
+        if tr != "udp":
+            return False
+        err_msg: str | None = None
+        with self._io_lock:
+            if require_epoch is not None and self._tx_epoch != require_epoch:
+                return False
+            sock = self.udp_sock
+            if sock is None:
+                err_msg = "UDP socket is not open"
+            else:
+                try:
+                    sock.sendto(payload, udp_dest)
+                except OSError as exc:
+                    err_msg = f"UDP send failed: {exc}"
+        if err_msg is not None:
+            self.log_wire("ERR", err_msg)
+            return False
+        return True
+
     # -- Subprocess Kill Helpers (Serial-Pinned Synchronous Fibre Abort, Zero Launch Race) --
 
     def _kill_fibre_procs(self) -> tuple[bool, bool]:
@@ -1041,8 +1081,8 @@ class RigController:
                     # Worst-case P 2 descent from 140,000 counts is ~11.2 s -> enforce 11.5 s PARKING settling
                     self.power_state = "PARKING"
                     self.park_ready_at = time.monotonic() + 11.5
-            # Restore crushed vel_limit on CDC before P 2 so Park doesn't crawl for 70 s!
-            if tr == "cdc" and was_crushed:
+            # Restore crushed vel_limit before P 2 / P2 so Park doesn't crawl for 70 s!
+            if tr in ("cdc", "udp") and was_crushed:
                 g_cmd = f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
                 self.send_raw(g_cmd)
                 with self.lock:
@@ -1114,8 +1154,9 @@ class RigController:
                     # Firmware P 3 takes 8.03 s (40% travel) to 8.94 s (100% travel) -> 10.0 s lockout!
                     self.power_state = "LIFTING"
                     self.lift_ready_at = time.monotonic() + 10.0
-            # On USB CDC, ALWAYS send G 0 100 ... before P 3 (pins vel_limit=100 to avoid vdiv bug & restores after P 1)
-            if tr == "cdc":
+            # On BOTH USB CDC and transparent USR-TCP232-T2 UDP, ALWAYS send G 0 100 ... before P3
+            # (pins vel_limit=100 to avoid 0x0802068a vdiv inversion bug & restores after P 1).
+            if tr in ("cdc", "udp"):
                 g_cmd = f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
                 g_ok, _ = self.send_raw(g_cmd, require_epoch=epoch)
                 if not g_ok:
@@ -1124,7 +1165,7 @@ class RigController:
                             self.power_state = "PARKED"
                             self.lift_ready_at = 0.0
                     self.broadcast_state()
-                    raise RuntimeError("P3 Lift aborted: CDC tuning TX failed or superseded")
+                    raise RuntimeError(f"P3 Lift aborted: {tr.upper()} tuning TX failed or superseded")
                 with self.lock:
                     self._vel_limit_crushed = False
             cmd = "P 3" if tr == "cdc" else "P3"
@@ -1145,7 +1186,7 @@ class RigController:
                 if self.power_state != "PAUSED":
                     raise ValueError("Can only resume from PAUSED state; use P3 Lift from PARKED or ESTOPPED")
                 if time.monotonic() < self.lift_ready_at:
-                    raise ValueError("P3 homing settling lockout still active")
+                    raise ValueError("P3 lift settling lockout still active")
                 epoch = self._tx_epoch
                 self._hold_current_output_position()
                 self.power_state = "LIFTED"
@@ -1167,7 +1208,11 @@ class RigController:
                     self.broadcast_state()
                     raise RuntimeError("P0 Resume TX failed or superseded by stop")
             else:
-                # Reset charge_pump via A frame FIRST, then send P0 so Axis::do_checks() doesn't re-latch hold_zero!
+                # Transparent USR-TCP232-T2 UDP: restore G 0 100 ..., reset charge_pump via A 1..6 FIRST, then P0!
+                g_cmd = f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
+                self.send_raw(g_cmd, expect_reply=False, require_epoch=epoch)
+                with self.lock:
+                    self._vel_limit_crushed = False
                 self._step_slew_and_send(0.0, quiet=True)
                 time.sleep(0.02)
                 ok, _ = self.send_raw("P0", expect_reply=False, require_epoch=epoch)
@@ -1177,26 +1222,19 @@ class RigController:
                             self.power_state = "PAUSED"
                     self.broadcast_state()
                     raise RuntimeError("P0 Resume UDP TX failed or superseded by stop")
-                self.log_wire("SYS", "RESUMED motion output (sent A -> P0 to clear charge_pump latch)")
+                self.log_wire("SYS", "RESUMED motion output (sent G 0 -> A 1..6 -> P0 to clear charge_pump latch)")
             self.broadcast_state()
             return {"ok": True, "power_state": self.power_state, "armed": self.armed}
 
         raise ValueError(f"Unknown power action: {action}")
 
-    def _build_udp_a_frame(self, axes: list[int]) -> str:
-        t = self.tuning
-        tac = self.tactile
-        rpm14 = max(0, min(16383, int(tac["rpm"])))
-        acc100 = max(0, min(100, int(round(tac["throttle"] * 100.0))))
-        return (
-            f"A {axes[0]} {axes[1]} {axes[2]} {axes[3]} {axes[4]} {axes[5]} "
-            f"{rpm14} {acc100} {int(t['vel_limit'])} {int(t['accel'])} "
-            f"{int(t['gain'])} {int(t['response'])} {int(t['rpm_gain'])} {int(t['travel'])}"
-        )
+    def _build_native_a_lines(self, axes: list[int]) -> list[str]:
+        """Native ODrive 0.4.8-dev UART4 A-commands (forwarded raw by transparent USR-TCP232-T2)."""
+        return [f"A {idx} {val}" for idx, val in enumerate(axes, start=1)]
 
     def _step_slew_and_send(self, dt: float, quiet: bool = True) -> None:
         now_tx = time.monotonic()
-        need_cdc_p0 = False
+        need_p0_unlatch = False
         with self.lock:
             if self.power_state != "LIFTED":
                 return
@@ -1210,8 +1248,8 @@ class RigController:
             interval = 1.0 / max(15.0, min(60.0, float(self.stream_hz)))
             if self._last_a_tx_ts > 0.0:
                 since_last = max(0.0, now_tx - self._last_a_tx_ts)
-                if self.transport == "cdc" and since_last > 0.12:
-                    need_cdc_p0 = True
+                if self.transport in ("cdc", "udp") and since_last > 0.12:
+                    need_p0_unlatch = True
                 dt_c = min(dt, since_last, interval * 1.5)
             else:
                 dt_c = min(dt, interval)
@@ -1225,18 +1263,25 @@ class RigController:
                     self.output_axes_u16[i] += math.copysign(max_step, diff)
             axes = [max(0, min(65535, int(round(v)))) for v in self.output_axes_u16]
             tr = self.transport
-            frame = self._build_udp_a_frame(axes) if tr in ("udp", "sim") else ""
+            a_lines = self._build_native_a_lines(axes)
             self._last_a_tx_ts = now_tx
 
         if tr in ("udp", "sim"):
-            self.send_raw(frame, expect_reply=False, quiet=quiet, require_epoch=epoch)
+            # Transparent USR-TCP232-T2 bridge forwards CR-delimited A 1..6 lines straight to all 3 ODrives' UART4!
+            if need_p0_unlatch and tr == "udp":
+                self.send_udp_batch(a_lines, quiet=quiet, require_epoch=epoch)
+                time.sleep(0.02)
+                self.send_raw("P0", expect_reply=False, quiet=True, require_epoch=epoch)
+            else:
+                self.send_udp_batch(a_lines, quiet=quiet, require_epoch=epoch)
         elif tr == "cdc":
-            if need_cdc_p0:
-                self.send_raw("P 0", expect_reply=False, quiet=True, require_epoch=epoch)
-            for idx, val in enumerate(axes, start=1):
-                ok, _ = self.send_raw(f"A {idx} {val}", expect_reply=False, quiet=quiet, require_epoch=epoch)
+            for ln in a_lines:
+                ok, _ = self.send_raw(ln, expect_reply=False, quiet=quiet, require_epoch=epoch)
                 if not ok:
                     break
+            if need_p0_unlatch:
+                time.sleep(0.02)
+                self.send_raw("P 0", expect_reply=False, quiet=True, require_epoch=epoch)
 
     def push_tuning(self) -> None:
         with self.lock:
@@ -1245,17 +1290,10 @@ class RigController:
             epoch = self._tx_epoch
             tr = self.transport
             t = dict(self.tuning)
-            lifted = self.power_state == "LIFTED"
-            axes = [max(0, min(65535, int(round(v)))) for v in self.output_axes_u16]
-            udp_frame = self._build_udp_a_frame(axes) if lifted and tr == "udp" else ""
-            if udp_frame:
-                self._last_a_tx_ts = time.monotonic()
-        if tr == "cdc":
-            # Pin G vel_limit to 100 on CDC due to Insecta 0x0802068a vdiv.f32 inversion bug!
+        if tr in ("cdc", "udp"):
+            # Pin G vel_limit to 100 on BOTH CDC and transparent USR-TCP232-T2 UDP due to 0x0802068a vdiv bug!
             cmd = f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
-            self.send_raw(cmd, require_epoch=epoch)
-        elif udp_frame:
-            self.send_raw(udp_frame, quiet=False, require_epoch=epoch)
+            self.send_raw(cmd, expect_reply=False, quiet=False, require_epoch=epoch)
 
     def push_tactile(self) -> None:
         with self.lock:
@@ -1264,18 +1302,17 @@ class RigController:
             epoch = self._tx_epoch
             tr = self.transport
             tac = {"rpm": self.tactile["rpm"], "throttle": self.tactile["throttle"], "bumps": list(self.tactile["bumps"])}
-            lifted = self.power_state == "LIFTED"
-            axes = [max(0, min(65535, int(round(v)))) for v in self.output_axes_u16]
-            udp_frame = self._build_udp_a_frame(axes) if lifted and tr == "udp" else ""
-            if udp_frame:
-                self._last_a_tx_ts = time.monotonic()
+        b = tac["bumps"]
+        lines = [
+            f"T 48 {tac['rpm']} 0 0 0",
+            f"E2 {tac['throttle']:.3f}",
+            f"T 100 {b[0]:.3f} {b[1]:.3f} {b[2]:.3f} {b[3]:.3f}",
+        ]
         if tr == "cdc":
-            self.send_raw(f"T 48 {tac['rpm']} 0 0 0", require_epoch=epoch)
-            self.send_raw(f"E2 {tac['throttle']:.3f}", require_epoch=epoch)
-            b = tac["bumps"]
-            self.send_raw(f"T 100 {b[0]:.3f} {b[1]:.3f} {b[2]:.3f} {b[3]:.3f}", require_epoch=epoch)
-        elif udp_frame:
-            self.send_raw(udp_frame, quiet=False, require_epoch=epoch)
+            for ln in lines:
+                self.send_raw(ln, require_epoch=epoch)
+        elif tr == "udp":
+            self.send_udp_batch(lines, quiet=False, require_epoch=epoch)
 
     # -- Background Loop --
 
@@ -1446,6 +1483,7 @@ class RigController:
                 ready_evt.set()
                 self.log_wire("SYS", f"FlyPT UDP proxy listening on 0.0.0.0:{port} ({'LIVE' if forward else 'VIEW-ONLY'})")
                 last_pkt = time.monotonic()
+                last_fwd_g: tuple[int, ...] | None = None
                 try:
                     while not self._proxy_stop.is_set():
                         r, _, _ = select.select([sock], [], [], 0.1)
@@ -1458,7 +1496,7 @@ class RigController:
                         now_p = time.monotonic()
                         dt_p = max(0.0, min(0.2, now_p - last_pkt))
                         last_pkt = now_p
-                        fwd_frame: str | None = None
+                        fwd_lines: list[str] | None = None
                         fwd_epoch = 0
                         park_req = False
                         with self.lock:
@@ -1467,18 +1505,17 @@ class RigController:
                             fwd = self.proxy_forward and self.transport != "cdc" and (self.transport == "sim" or self.armed)
                             lifted = self.power_state == "LIFTED"
                             sc = self.proxy_scale
-                            parts = text.split()
+                            raw_lines = [ln.strip() for ln in re.split(r"[\r\n]+", text) if ln.strip()]
+                            parts = raw_lines[0].split() if len(raw_lines) == 1 else []
+                            # Parse either FlyPT 14-arg A-frame OR native multi-line A 1..6 batch
+                            parsed_axes: list[float] | None = None
+                            parsed_g: tuple[int, int, int, int, int, int] | None = None
                             if len(parts) >= 7 and parts[0] == "A":
                                 try:
                                     raw_axes = [_finite_float(parts[i], 0.0, 65535.0, f"A{i}") for i in range(1, 7)]
-                                    scaled = [
-                                        max(0, min(65535, int(round(32767.0 + (v - 32767.0) * sc))))
-                                        for v in raw_axes
-                                    ]
-                                    # Validate ALL trailing fields BEFORE mutating output_axes_u16!
                                     t = self.tuning
-                                    rpm_in = _finite_int(parts[7], 0, 16383, "rpm") if len(parts) > 7 else 0
-                                    acc_in = _finite_int(parts[8], 0, 100, "acc") if len(parts) > 8 else 0
+                                    _ = _finite_int(parts[7], 0, 16383, "rpm") if len(parts) > 7 else 0
+                                    _ = _finite_int(parts[8], 0, 100, "acc") if len(parts) > 8 else 0
                                     g_keys = ("vel_limit", "accel", "gain", "response", "rpm_gain")
                                     capped_g = []
                                     for idx, gk in enumerate(g_keys):
@@ -1486,40 +1523,64 @@ class RigController:
                                         in_g = _finite_int(parts[9 + idx], lo, 100, gk) if len(parts) > (9 + idx) else t[gk]
                                         capped_g.append(max(lo, min(in_g, int(t[gk]))))
                                     pinned_travel = max(20, min(100, int(t["travel"])))
-
-                                    # View-Only updates isolated preview ONLY — NEVER touches live targets!
-                                    self.proxy_preview_axes_u16 = scaled
-                                    if fwd and lifted:
-                                        fwd_epoch = self._tx_epoch
-                                        self.axis_override = True
-                                        self.target_axes_u16 = scaled
-                                        dt_eff = min(dt_p, max(0.0, now_p - self._last_a_tx_ts)) if self._last_a_tx_ts > 0.0 else min(dt_p, 0.05)
-                                        max_step = self.max_slew_u16_per_sec * dt_eff
-                                        for i in range(6):
-                                            diff = float(scaled[i]) - self.output_axes_u16[i]
-                                            if abs(diff) <= max_step:
-                                                self.output_axes_u16[i] = float(scaled[i])
-                                            else:
-                                                self.output_axes_u16[i] += math.copysign(max_step, diff)
-                                        out_axes = [max(0, min(65535, int(round(v)))) for v in self.output_axes_u16]
-                                        self._last_a_tx_ts = now_p
-                                        fwd_frame = (
-                                            f"A {out_axes[0]} {out_axes[1]} {out_axes[2]} {out_axes[3]} {out_axes[4]} {out_axes[5]} "
-                                            f"{rpm_in} {acc_in} {capped_g[0]} {capped_g[1]} {capped_g[2]} {capped_g[3]} {capped_g[4]} {pinned_travel}"
-                                        )
+                                    parsed_axes = raw_axes
+                                    # Pin vel_limit=100 on USR-TCP232-T2 G 0 due to 0x0802068a vdiv inversion bug!
+                                    parsed_g = (100, capped_g[1], capped_g[2], capped_g[3], capped_g[4], pinned_travel)
                                 except (ValueError, OverflowError):
-                                    pass
-                            elif text in ("P2", "P 2") and fwd:
+                                    parsed_axes = None
+                            elif len(raw_lines) >= 1 and all(ln.startswith("A ") and len(ln.split()) == 3 for ln in raw_lines):
+                                try:
+                                    ax_map: dict[int, float] = {}
+                                    for ln in raw_lines:
+                                        p2 = ln.split()
+                                        ax_i = _finite_int(p2[1], 1, 6, "axis")
+                                        ax_map[ax_i] = _finite_float(p2[2], 0.0, 65535.0, f"A{ax_i}")
+                                    if len(ax_map) == 6:
+                                        parsed_axes = [ax_map[i] for i in range(1, 7)]
+                                        t = self.tuning
+                                        parsed_g = (100, int(t["accel"]), int(t["gain"]), int(t["response"]), int(t["rpm_gain"]), max(20, min(100, int(t["travel"]))))
+                                except (ValueError, OverflowError):
+                                    parsed_axes = None
+
+                            if parsed_axes is not None:
+                                scaled = [
+                                    max(0, min(65535, int(round(32767.0 + (v - 32767.0) * sc))))
+                                    for v in parsed_axes
+                                ]
+                                # View-Only updates isolated preview ONLY — NEVER touches live targets!
+                                self.proxy_preview_axes_u16 = scaled
+                                if fwd and lifted:
+                                    fwd_epoch = self._tx_epoch
+                                    self.axis_override = True
+                                    self.target_axes_u16 = scaled
+                                    dt_eff = min(dt_p, max(0.0, now_p - self._last_a_tx_ts)) if self._last_a_tx_ts > 0.0 else min(dt_p, 0.05)
+                                    max_step = self.max_slew_u16_per_sec * dt_eff
+                                    for i in range(6):
+                                        diff = float(scaled[i]) - self.output_axes_u16[i]
+                                        if abs(diff) <= max_step:
+                                            self.output_axes_u16[i] = float(scaled[i])
+                                        else:
+                                            self.output_axes_u16[i] += math.copysign(max_step, diff)
+                                    out_axes = [max(0, min(65535, int(round(v)))) for v in self.output_axes_u16]
+                                    self._last_a_tx_ts = now_p
+                                    fwd_lines = []
+                                    if parsed_g is not None and parsed_g != last_fwd_g:
+                                        fwd_lines.append(
+                                            f"G 0 {parsed_g[0]} {parsed_g[1]} {parsed_g[2]} {parsed_g[3]} {parsed_g[4]} {parsed_g[5]}"
+                                        )
+                                        last_fwd_g = parsed_g
+                                    fwd_lines.extend(self._build_native_a_lines(out_axes))
+                            elif any(ln in ("P2", "P 2") for ln in raw_lines) and fwd:
                                 park_req = True
-                            elif re.match(r"^P\s*0*3\b", text, re.I):
+                            elif any(re.match(r"^P\s*0*3\b", ln, re.I) for ln in raw_lines):
                                 self.log_wire("SYS", "Blocked remote P3 Lift from FlyPT proxy (click P3 Lift in GUI instead)")
                         if park_req:
                             try:
                                 self.power_command("park")
                             except Exception:
                                 pass
-                        elif fwd_frame is not None:
-                            self.send_raw(fwd_frame, quiet=True, require_epoch=fwd_epoch)
+                        elif fwd_lines is not None:
+                            self.send_udp_batch(fwd_lines, quiet=True, require_epoch=fwd_epoch)
                 finally:
                     sock.close()
                     with self.lock:

@@ -8,15 +8,16 @@ Safety design:
   - In UDP streaming mode, Ctrl-C automatically sends P2\\r (park) before exiting.
 
 Examples:
-  # Track A — UDP bridge commands (port 20108)
-  python3 tools/udp_rig_test.py udp p3 --dry-run
-  python3 tools/udp_rig_test.py udp p2
-  python3 tools/udp_rig_test.py udp center --duration 3.0 --travel 50
-  python3 tools/udp_rig_test.py udp nudge --axis 5 --delta 1000 --duration 2.0
+  # Track A — Transparent USR-TCP232-T2 UDP bridge (port 20108, pin en6 on macOS!)
+  python3 tools/udp_rig_test.py udp p3 --iface en6 --dry-run
+  python3 tools/udp_rig_test.py udp p2 --iface en6
+  python3 tools/udp_rig_test.py udp center --iface en6 --duration 3.0 --travel 100
+  python3 tools/udp_rig_test.py udp nudge --iface en6 --axis 5 --delta 1000 --duration 2.0
 
   # Track A — Direct ODrive USB CDC / UART ASCII (460800 baud)
   python3 tools/udp_rig_test.py serial-a --port /dev/cu.usbmodemXXXX c8
-  python3 tools/udp_rig_test.py serial-a --port /dev/cu.usbmodemXXXX move --motor 0 --pos 5000 --speed 500
+  python3 tools/udp_rig_test.py serial-a --port /dev/cu.usbmodemXXXX c80
+  python3 tools/udp_rig_test.py serial-a --port /dev/cu.usbmodemXXXX move --axis 5 --u16 32767
 
   # Track B — Native ODrive 0.5.6 ASCII (115200 baud, hard-clamped 0..34 turns)
   python3 tools/udp_rig_test.py serial-b --port /dev/cu.usbmodemXXXX status
@@ -25,16 +26,14 @@ Examples:
 
 import argparse
 import socket
+import struct
 import sys
 import time
 
 TRACK_B_MAX_TURNS = 34.0  # 34 turns * 15 mm = 510 mm hard safety ceiling
 
 
-def build_track_a_frame(
-    axes: list[int],
-    rpm: int = 0,
-    accel_pedal: int = 0,
+def build_track_a_tuning(
     vel_lim: int = 100,
     accel_lim: int = 40,
     gain: int = 50,
@@ -42,34 +41,60 @@ def build_track_a_frame(
     rpm_gain: int = 0,
     travel: int = 100,
 ) -> bytes:
+    """Native ODrive 0.4.8-dev G 0 command (transparent USR-TCP232-T2 bridge)."""
+    return f"G 0 {int(vel_lim)} {int(accel_lim)} {int(gain)} {int(response)} {int(rpm_gain)} {int(travel)}\r".encode("ascii")
+
+
+def build_track_a_frame(axes: list[int]) -> bytes:
+    """Native ODrive 0.4.8-dev 6-axis UART4 batch forwarded raw by USR-TCP232-T2."""
     assert len(axes) == 6
     clamped = [max(0, min(65535, int(v))) for v in axes]
-    line = (
-        f"A {clamped[0]} {clamped[1]} {clamped[2]} {clamped[3]} {clamped[4]} {clamped[5]} "
-        f"{rpm} {accel_pedal} {vel_lim} {accel_lim} {gain} {response} {rpm_gain} {travel}\r"
-    )
-    return line.encode("ascii")
+    return ("".join(f"A {i} {v}\r" for i, v in enumerate(clamped, start=1))).encode("ascii")
 
 
-def send_udp(host: str, port: int, payload: bytes, dry_run: bool) -> None:
+def send_udp(
+    host: str,
+    port: int,
+    payload: bytes,
+    dry_run: bool,
+    bind_ip: str = "",
+    iface: str = "",
+) -> None:
     if dry_run:
-        print(f"[DRY-RUN UDP -> {host}:{port}] {payload!r}")
+        via = f" via {iface or bind_ip}" if (iface or bind_ip) else ""
+        print(f"[DRY-RUN UDP -> {host}:{port}{via}] {payload!r}")
         return
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         if host.endswith(".255") or host == "255.255.255.255":
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        if sys.platform == "darwin" and iface:
+            # macOS routes 255.255.255.255 out en0 (Wi-Fi) unless IP_BOUND_IF (25) pins the NIC.
+            idx = socket.if_nametoindex(iface)
+            sock.setsockopt(socket.IPPROTO_IP, 25, struct.pack("I", idx))
+        if bind_ip:
+            sock.bind((bind_ip, 0))
         sock.sendto(payload, (host, port))
     finally:
         sock.close()
 
 
 def cmd_udp(args: argparse.Namespace) -> int:
+    vel = max(100, int(args.vel))  # Firmware 0x0802068a vdiv bug: < 100 runs FASTER!
+    travel = max(20, min(100, int(args.travel)))
+    g_pkt = build_track_a_tuning(
+        vel_lim=vel,
+        accel_lim=args.accel,
+        gain=args.gain,
+        response=args.response,
+        rpm_gain=0,
+        travel=travel,
+    )
     if args.action == "p3":
-        send_udp(args.host, args.port, b"P3\r", args.dry_run)
+        send_udp(args.host, args.port, g_pkt + b"P3\r", args.dry_run, args.bind_ip, args.iface)
         return 0
     if args.action == "p2":
-        send_udp(args.host, args.port, b"P2\r", args.dry_run)
+        send_udp(args.host, args.port, b"P2\r", args.dry_run, args.bind_ip, args.iface)
         return 0
 
     axes = [32767] * 6
@@ -82,30 +107,26 @@ def cmd_udp(args: argparse.Namespace) -> int:
             return 2
         axes[args.axis - 1] = 32767 + args.delta
 
-    frame = build_track_a_frame(
-        axes=axes,
-        vel_lim=args.vel,
-        accel_lim=args.accel,
-        gain=args.gain,
-        response=args.response,
-        rpm_gain=0,
-        travel=args.travel,
-    )
-
+    frame = build_track_a_frame(axes=axes)
     interval_s = max(0.005, args.interval_ms / 1000.0)  # Enforce >= 5 ms on Insecta 0.4.8-dev!
     if args.dry_run:
+        print(f"[DRY-RUN INIT] {g_pkt!r} -> {frame!r} -> 20ms -> b'P0\\r'")
         print(f"[DRY-RUN STREAM {args.duration}s @ {interval_s*1000:.1f}ms] {frame!r}")
         return 0
 
     print(f"Streaming to {args.host}:{args.port} every {interval_s*1000:.1f} ms for {args.duration}s (Ctrl-C sends P2 park)...")
     end_t = time.monotonic() + args.duration
     try:
+        # Send G 0 tuning, reset charge_pump with first A 1..6 batch, then wait 20 ms and send P0 to clear hold_zero.
+        send_udp(args.host, args.port, g_pkt + frame, False, args.bind_ip, args.iface)
+        time.sleep(0.02)
+        send_udp(args.host, args.port, b"P0\r", False, args.bind_ip, args.iface)
         while time.monotonic() < end_t:
-            send_udp(args.host, args.port, frame, dry_run=False)
+            send_udp(args.host, args.port, frame, False, args.bind_ip, args.iface)
             time.sleep(interval_s)
     except KeyboardInterrupt:
         print("\nInterrupted! Sending P2 (park)...")
-        send_udp(args.host, args.port, b"P2\r", dry_run=False)
+        send_udp(args.host, args.port, b"P2\r", False, args.bind_ip, args.iface)
     return 0
 
 
@@ -131,19 +152,29 @@ def open_serial_or_dry(port: str, baud: int, lines: list[bytes], dry_run: bool) 
 
 def cmd_serial_a(args: argparse.Namespace) -> int:
     if args.action == "c8":
-        lines = [b"c8\n"]
+        lines = [b"c8\r"]
+    elif args.action == "c80":
+        lines = [b"C 8 0\r"]
+    elif args.action == "c81":
+        lines = [b"C 8 1\r"]
+    elif args.action == "c70":
+        lines = [b"C 7 0\r"]
+    elif args.action == "c71":
+        lines = [b"C 7 1\r"]
     elif args.action == "p3":
-        lines = [b"P 3\n"]
+        lines = [build_track_a_tuning(), b"P 3\r"]
     elif args.action == "p2":
-        lines = [b"P 2\n"]
+        lines = [b"P 2\r"]
     elif args.action == "move":
-        if args.motor not in (0, 1):
-            print("Error: --motor must be 0 or 1", file=sys.stderr)
+        # Note: firmware `x` (0x0802169c) passes vel_setpoint=0 and cannot move the shaft;
+        # use native A <axis> <u16> + P 0 unlatch on a detached bench actuator instead.
+        if not (1 <= args.axis <= 6):
+            print("Error: --axis must be 1..6 (Board 1-2: 1..2, Board 3-4: 3..4, Board 5-6: 5..6)", file=sys.stderr)
             return 2
-        if not (0.0 <= args.pos <= 140000.0):
-            print("Error: --pos must be within 0..140000 counts", file=sys.stderr)
+        if not (0 <= args.u16 <= 65535):
+            print("Error: --u16 must be within 0..65535", file=sys.stderr)
             return 2
-        lines = [f"x {args.motor} {args.pos:.1f} {args.speed:.1f}\n".encode("ascii")]
+        lines = [build_track_a_tuning(), f"A {args.axis} {args.u16}\r".encode("ascii"), b"P 0\r"]
     else:
         return 2
     return open_serial_or_dry(args.port, args.baud, lines, args.dry_run)
@@ -181,11 +212,13 @@ def main() -> int:
     p_udp.add_argument("action", choices=["p3", "p2", "center", "nudge"])
     p_udp.add_argument("--host", default="255.255.255.255")
     p_udp.add_argument("--port", type=int, default=20108)
+    p_udp.add_argument("--bind-ip", default="", help="Optional local source IP to bind")
+    p_udp.add_argument("--iface", default="", help="Optional NIC name for macOS IP_BOUND_IF (e.g. en6)")
     p_udp.add_argument("--axis", type=int, default=1, help="Axis 1..6 for nudge")
     p_udp.add_argument("--delta", type=int, default=1000, help="16-bit offset from 32767 for nudge")
     p_udp.add_argument("--duration", type=float, default=2.0)
     p_udp.add_argument("--interval-ms", type=float, default=5.0)
-    p_udp.add_argument("--vel", type=int, default=100, help="Keep at 100 (0x0802068a vdiv bug makes <100 FASTER)")
+    p_udp.add_argument("--vel", type=int, default=100, help="Pinned >=100 (0x0802068a vdiv bug makes <100 FASTER)")
     p_udp.add_argument("--accel", type=int, default=40)
     p_udp.add_argument("--gain", type=int, default=50)
     p_udp.add_argument("--response", type=int, default=50)
@@ -193,12 +226,11 @@ def main() -> int:
     p_udp.add_argument("--dry-run", action="store_true")
 
     p_sa = sub.add_parser("serial-a", help="Track A: Direct Insecta 0.4.8-dev ODrive serial (460800 baud)")
-    p_sa.add_argument("action", choices=["c8", "p3", "p2", "move"])
+    p_sa.add_argument("action", choices=["c8", "c80", "c81", "c70", "c71", "p3", "p2", "move"])
     p_sa.add_argument("--port", required=True)
     p_sa.add_argument("--baud", type=int, default=460800)
-    p_sa.add_argument("--motor", type=int, default=0)
-    p_sa.add_argument("--pos", type=float, default=5000.0)
-    p_sa.add_argument("--speed", type=float, default=500.0)
+    p_sa.add_argument("--axis", type=int, default=5, help="Global axis 1..6 for native A move")
+    p_sa.add_argument("--u16", type=int, default=32767, help="16-bit setpoint 0..65535 for native A move")
     p_sa.add_argument("--dry-run", action="store_true")
 
     p_sb = sub.add_parser("serial-b", help="Track B: Native ODrive 0.5.6 ASCII serial (115200 baud)")

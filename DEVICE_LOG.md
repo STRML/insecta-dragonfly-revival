@@ -10,7 +10,7 @@ Chronological log of every live read, flash, config change, and test performed o
 |---|---|---|---|---|---|
 | **Board 1-2** | Rear / AC power inlet | Yellow/Green | `0x0000205135853056` | `35533162360918` | `120` |
 | **Board 3-4** | Front-Right | Blue | `0x0000207c35853056` | `35717845954646` | `121` |
-| **Board 5-6** | Front-Left (Axis 6 detached) | Brown | `0x0000207835843056` | `35700666019926` | `122` |
+| **Board 5-6** | Front-Left (Axis 6 parked `IDLE`, motor plug disconnected) | Brown | `0x0000207835843056` | `35700666019926` | `122` |
 
 ---
 
@@ -120,4 +120,39 @@ Chronological log of every live read, flash, config change, and test performed o
   - `c8` -> `D1 T999 0 35700666019926`
   - `C 8 0` -> `D1 T1001 0 4 4096 1 1 25 15 70 1.25 30 150 1 1 2 600` (field 13 = `2` -> `drive_id 122`, Axis 5 startup `1 1`)
   - `C 8 1` -> `D1 T1001 0 4 4096 1 1 25 15 70 1.25 30 150 0 0 2 600` (field 13 = `2` -> `drive_id 122`, Axis 6 safely `0 0` / `IDLE`)
-- **Status:** **All 3 boards flashed & unified on Track A unlocked `0.4.8-dev` (`drive_id = 120 / 121 / 122`). 5 of 6 axes verified in closed-loop (`err = 0x0`).** Remaining work: clean/reflow & re-seat Axis 6's `AS5047P` endcap, hand-verify encoder counts, bench-calibrate Axis 6 on Board 5-6 (leave USB plugged into Board 5-6 for this!), insulate exposed UART4 splices, reattach Axis 6, and test Ethernet `P3`/`P2`.
+- **Status:** **All 3 boards flashed & unified on Track A unlocked `0.4.8-dev` (`drive_id = 120 / 121 / 122`). 5 of 6 axes verified in closed-loop (`err = 0x0`).**
+
+---
+
+## Session 2 - December 4-5, 2026
+
+### 22:09-22:10 EST (Dec 4) - Horizontal bench calibration of Axis 6 (`Board 5-6 / axis1`)
+- **Action:** With Axis 6 mechanically detached, lying horizontal on the floor, and its `AS5047P` red endcap re-seated, ran `AXIS_STATE_FULL_CALIBRATION_SEQUENCE` on Board 5-6 `axis1` over legacy Fibre v0.1 (`~/.cache/insecta/odrive04-venv`).
+- **Result:**
+  - Completed cleanly in **`14.3 s`** with **`0x0` errors** across axis, motor, encoder, and controller.
+  - Measured `phase_resistance = 0.02953 Ohm` (2023 NVM: `0.02930 Ohm`), `phase_inductance = 86.28 uH` (2023 NVM: `87.87 uH`).
+  - Measured **`encoder.offset = -3638`** (`offset_float = 0.420`) - an exact single-count match to the October 2023 Sector 11 NVM (`-3638`), confirming the shaft magnet and encoder alignment are spotless (`span = 8923`, `idx_found = True`).
+  - Closed-loop hold verified smoothly (`Iq = -0.03 to -0.31 A`).
+
+### 22:21-22:42 EST (Dec 4) - First Ethernet `P3` lift on Axes 1-4 & Board 5-6 DFU flash audit
+- **Ethernet routing discovery:** macOS routed UDP broadcasts (`255.255.255.255:20108`) out `en0` (Wi-Fi) even after `sock.bind(('169.254.x.x', 0))`. Pinning the socket with macOS `IP_BOUND_IF` (`25`) to `en6` immediately delivered `P3` and `P2` to the rig (first Ethernet lift on Axes 1-4).
+- **Board 5-6 USB freeze investigation:** High-current (`30-36 A`) moves on Axis 6 caused Board 5-6 USB to hang (`ValueError: The device has no langid`).
+- **Full 1 MB DFU readback (`22:42`):** Dumped Board 5-6 flash over USB DFU and diffed against `build/insecta-0.4.8/insecta-0.4.8-unlocked-no-nvm.bin`: **`0` byte diffs** across code flash (`0x000000`..`0x02d5ff`) and intact Sector 11 NVM. Confirmed zero flash corruption.
+
+### 23:02-00:10 EST (Dec 4-5) - Hardware fault isolation (`M0 <-> M1` swap test): Board 5-6 healthy, Axis 6 Phase B-C short proven
+- **Board 5-6 safe-IDLE bench check (`23:02`):** Booted Board 5-6 cleanly into `IDLE`, verified `drv_fault = 0`, `vbus = 20.9-21.3 V`, all `M1` MOSFET body diodes `0.510 V`, and 1-to-1 continuity on all 3 internal brown bulkhead wires.
+- **Live `Ia / Ib / Ic` sampling & `M0 <-> M1` 3-pin plug swap (`00:01-00:10`):**
+  - **`M1` driving Axis 5's motor:** Balanced `Ia = 6.75 A / Ib = 6.67 A / Ic = 6.81 A` (`err = 0x0`, `drv_fault = 0`) - **proving Board 5-6's `M1` inverter, gate driver, and internal wiring are 100% healthy.**
+  - **`M0` driving Axis 6's motor (swapped plug):** Asymmetric `Ia = 9.51 A`, **`Ib = 31.49 A`, `Ic = 32.43 A`** (`3.4x` current spike occurring only when `V_b != V_c`). Two 25 s `5 A` cable-wiggle tests held a rock-steady `2.6x` ratio (solid short, not intermittent).
+  - **Root cause:** Axis 6's external motor cable / 3-pin aviation plug / motor has a solid **`~0.016 Ohm` Phase B-C short** (~1.5 m motor cable round-trip, which hides under typical `0.25 Ohm` multimeter test-lead resistance as `0.3 Ohm`). At `30-36 A` commanded, the `3.6x` multiplier drove `110-130 A` through the short and reset/froze Board 5-6 USB.
+
+### 00:20-00:22 EST (Dec 5) - Safe 5-leg NVM save & first synchronized 5-leg `P3` / `P2` Ethernet lift
+- **Action:** Left Axis 6's 3-pin motor plug disconnected; saved Board 5-6 NVM with `axis0` (Axis 5) startup ON (`startup_encoder_index_search = True`, `startup_closed_loop_control = True`) and `axis1` (Axis 6) safely in `IDLE` (`startup_* = False`).
+- **Result:** Sent `P3` and `P2` over Ethernet (`en6` via `IP_BOUND_IF`):
+  - **Axes 1, 2, 3, 4, and 5 lifted in unison to dead center** (`pos = 70000`, `Iq = 2.91 A`, `29.9 C`) and **parked cleanly** (`pos = 41`, `err = 0x0`).
+
+### 00:40 EST (Dec 5) - Visual proof of transparent `USR-TCP232-T2` Ethernet bridge
+- **Observation:** `P3` and `P2` worked over Ethernet while 14-arg `A <a1..a6> ...` roll/heave frames produced no motion. Close-up photos inside the central bay confirmed the green Ethernet bridge PCB silkscreen is **`USR-TCP232-T2`** (100% transparent Ethernet-to-UART4 bridge, zero microcontroller translator).
+- **Wiring hazard spotted:** Exposed bare-copper twisted UART4 splice directly on the `USR-TCP232-T2` JST plug, millimeters from uninsulated AC spade lugs (added to `TODO.md` power-off insulation list).
+- **Protocol fix applied in software:** Switched `gui/server.py`, `tools/udp_rig_test.py`, `build/profiles/DragonFly-TrackA-Safe.Mover`, and `tests/test_gui_safety.py` to send native ODrive `UART4` ASCII over UDP `20108` (`G 0 100 ...`, `P3`/`P2`/`P0`, atomic 6-line `A 1..6` batches, and `A -> 20ms -> P0` charge-pump unlatch).
+- **Current hardware state:** USB remains plugged into Board 5-6 (`0x0000207835843056`); Axes 1-5 live on Ethernet; Axis 6 in `IDLE` with motor plug disconnected awaiting Phase B-C short repair and UART splice insulation.

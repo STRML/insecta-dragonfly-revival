@@ -493,40 +493,83 @@ class LiveServerHarness:
 # Wire-Level Parsers & Physical Invariant Validators
 # ---------------------------------------------------------------------------
 
-def parse_udp_a_frame(cmd: str) -> dict[str, Any] | None:
-    parts = cmd.strip().split()
-    if not parts or parts[0] != "A":
+def parse_g0_cmd(line: str) -> dict[str, Any] | None:
+    parts = line.strip().split()
+    if len(parts) < 2 or parts[0] != "G" or parts[1] != "0":
         return None
-    if len(parts) != 15:
-        return {"malformed": True, "raw": cmd}
+    if len(parts) != 8:
+        return {"malformed": True, "raw": line}
     try:
-        nums = [int(x) for x in parts[1:]]
+        vals = [int(float(x)) for x in parts[2:]]
     except ValueError:
-        return {"malformed": True, "raw": cmd}
+        return {"malformed": True, "raw": line}
     return {
         "malformed": False,
-        "axes": nums[0:6],
-        "rpm": nums[6],
-        "acc": nums[7],
-        "vel_limit": nums[8],
-        "accel": nums[9],
-        "gain": nums[10],
-        "response": nums[11],
-        "rpm_gain": nums[12],
-        "travel": nums[13],
+        "vel_limit": vals[0],
+        "accel": vals[1],
+        "gain": vals[2],
+        "response": vals[3],
+        "rpm_gain": vals[4],
+        "travel": vals[5],
     }
 
 
+def parse_udp_a_frame(cmd: str) -> dict[str, Any] | None:
+    """
+    Parse a native USR-TCP232-T2 UDP datagram carrying A 1..6 <u16> CR-delimited lines
+    (with an optional leading G 0 100 ... tuning line when emitted by the FlyPT proxy).
+    """
+    lines = [ln.strip() for ln in re.split(r"[\r\n]+", cmd.strip()) if ln.strip()]
+    if not lines:
+        return None
+    g_info: dict[str, Any] | None = None
+    a_lines: list[str] = []
+    for ln in lines:
+        if ln.startswith("G 0 "):
+            g_info = parse_g0_cmd(ln)
+            if g_info is None or g_info.get("malformed"):
+                return {"malformed": True, "raw": cmd}
+        elif ln.startswith("A "):
+            a_lines.append(ln)
+        else:
+            return None
+    if not a_lines:
+        return None
+    if len(a_lines) != 6:
+        return {"malformed": True, "raw": cmd}
+    axes: list[int] = []
+    for expected_idx, ln in enumerate(a_lines, start=1):
+        parts = ln.split()
+        if len(parts) != 3 or parts[0] != "A":
+            return {"malformed": True, "raw": cmd}
+        try:
+            ax_id = int(parts[1])
+            val = int(parts[2])
+        except ValueError:
+            return {"malformed": True, "raw": cmd}
+        if ax_id != expected_idx:
+            return {"malformed": True, "raw": cmd}
+        axes.append(val)
+    res: dict[str, Any] = {"malformed": False, "axes": axes}
+    if g_info is not None:
+        res.update(g_info)
+    return res
+
+
 def is_x_move_cmd(cmd: str) -> bool:
-    s = cmd.strip()
-    if not s:
-        return False
-    return s.lower() == "x" or s.lower().startswith("x ")
+    for ln in re.split(r"[\r\n]+", cmd.strip()):
+        s = ln.strip().lower()
+        if s == "x" or s.startswith("x "):
+            return True
+    return False
 
 
 def is_a_frame_cmd(cmd: str) -> bool:
-    s = cmd.strip()
-    return s.startswith("A ") or s == "A" or s.startswith("a ")
+    for ln in re.split(r"[\r\n]+", cmd.strip()):
+        s = ln.strip()
+        if s.startswith("A ") or s == "A" or s.startswith("a "):
+            return True
+    return False
 
 
 def assert_zero_x_on_udp(test: unittest.TestCase, udp_packets: list[tuple[float, bytes]]) -> None:
@@ -538,11 +581,12 @@ def assert_udp_a_frame_bounds(test: unittest.TestCase, parsed: dict[str, Any], r
     test.assertFalse(parsed.get("malformed", False), f"Malformed UDP A-frame on wire: {raw!r}")
     for i, v in enumerate(parsed["axes"]):
         test.assertTrue(0 <= v <= 65535, f"Axis {i+1} out of u16 bounds in {raw!r}")
-    test.assertTrue(0 <= parsed["rpm"] <= 16383, f"RPM out of bounds in {raw!r}")
-    test.assertTrue(0 <= parsed["acc"] <= 100, f"Throttle out of bounds in {raw!r}")
-    for k in ("vel_limit", "accel", "gain", "response", "travel"):
-        test.assertTrue(10 <= parsed[k] <= 100, f"Gain {k}={parsed[k]} < 10 or > 100 in {raw!r}")
-    test.assertTrue(0 <= parsed["rpm_gain"] <= 100, f"rpm_gain out of bounds in {raw!r}")
+    if "vel_limit" in parsed:
+        test.assertEqual(parsed["vel_limit"], 100, f"UDP G 0 must pin vel_limit=100 (0x0802068a vdiv bug) in {raw!r}")
+        for k in ("accel", "gain", "response"):
+            test.assertTrue(10 <= parsed[k] <= 100, f"Gain {k}={parsed[k]} out of bounds in {raw!r}")
+        test.assertTrue(20 <= parsed["travel"] <= 100, f"Travel {parsed['travel']} out of [20, 100] in {raw!r}")
+        test.assertTrue(0 <= parsed["rpm_gain"] <= 100, f"rpm_gain out of bounds in {raw!r}")
 
 
 def check_slew_sequence(
@@ -801,16 +845,52 @@ class TestMockHardwareWireProtocols(unittest.TestCase):
         self.assertEqual(self.h.state()["tuning"]["travel"], 100)
         time.sleep(0.15)
         lifting_lines = [ln for _, ln in self.h.udp.lines()]
-        self.assertEqual(lifting_lines, ["P3"], f"Only P3 should transmit during LIFTING, got: {lifting_lines}")
+        self.assertEqual(len(lifting_lines), 2, f"Expected G 0 + P3 during LIFTING, got: {lifting_lines}")
+        g0 = parse_g0_cmd(lifting_lines[0])
+        self.assertIsNotNone(g0, f"Expected G 0 before P3 on UDP, got: {lifting_lines[0]!r}")
+        assert g0 is not None
+        self.assertEqual(g0["vel_limit"], 100)
+        self.assertEqual(lifting_lines[1], "P3")
 
-        # Transition to LIFTED and stream pose motion
+        # Transition to LIFTED: verify post-lift unlatch sends A 1..6 BEFORE P0!
+        self.h.udp.clear()
         self.h.settle_lift_now()
         self.assertEqual(self.h.state()["power_state"], "LIFTED")
+        settle_lines = [ln for _, ln in self.h.udp.lines()]
+        first_a_idx = next((i for i, ln in enumerate(settle_lines) if parse_udp_a_frame(ln) is not None), None)
+        first_p0_idx = next((i for i, ln in enumerate(settle_lines) if ln == "P0"), None)
+        self.assertIsNotNone(first_a_idx, f"Expected atomic A 1..6 batch on lift settle, got {settle_lines}")
+        self.assertIsNotNone(first_p0_idx, f"Expected P0 unlatch on lift settle, got {settle_lines}")
+        assert first_a_idx is not None and first_p0_idx is not None
+        self.assertLess(first_a_idx, first_p0_idx, f"A 1..6 must precede P0 to clear hold_zero: {settle_lines}")
+
+        # Stream pose motion and verify atomic 6-line A 1..6 batches via parse_udp_a_frame()
+        self.h.udp.clear()
         self.assertEqual(self.h.post("/api/pose", {"heave": 80.0, "streaming": True, "stream_hz": 30.0})[0], 200)
         self.assertTrue(
-            self.h.udp.wait_for(lambda pkts: sum(1 for _, b in pkts if b.startswith(b"A ")) >= 5, timeout=1.5),
-            "Expected UDP A-frames while LIFTED and moving",
+            self.h.udp.wait_for(
+                lambda pkts: sum(1 for _, b in pkts if parse_udp_a_frame(b.decode("ascii", "replace").strip()) is not None) >= 5,
+                timeout=1.5,
+            ),
+            "Expected atomic 6-line UDP A 1..6 batches while LIFTED and moving",
         )
+
+        # Backdate _last_a_tx_ts > 120ms to exercise the charge_pump recovery branch (A 1..6 -> 20ms -> P0)
+        self.h.udp.clear()
+        with self.h.rig.lock:
+            self.h.rig._last_a_tx_ts = time.monotonic() - 0.25
+        self.h.rig._step_slew_and_send(0.02, quiet=True)
+        self.assertTrue(
+            self.h.udp.wait_for(lambda pkts: any(b.strip() == b"P0" for _, b in pkts), timeout=1.0),
+            f"Timed out waiting for P0 on >120ms charge_pump recovery, got {self.h.udp.lines()}",
+        )
+        unlatch_lines = [ln for _, ln in self.h.udp.lines()]
+        u_a = next((i for i, ln in enumerate(unlatch_lines) if parse_udp_a_frame(ln) is not None), None)
+        u_p0 = next((i for i, ln in enumerate(unlatch_lines) if ln == "P0"), None)
+        self.assertIsNotNone(u_a, f"Expected A 1..6 on >120ms charge_pump recovery, got {unlatch_lines}")
+        self.assertIsNotNone(u_p0, f"Expected P0 on >120ms charge_pump recovery, got {unlatch_lines}")
+        assert u_a is not None and u_p0 is not None
+        self.assertLess(u_a, u_p0, f"A 1..6 must precede P0 on >120ms recovery: {unlatch_lines}")
 
         # Pause -> holds position, blocks pose & travel, emits zero A-frames
         self.assertEqual(self.h.post("/api/power", {"action": "pause"})[0], 200)
@@ -823,9 +903,20 @@ class TestMockHardwareWireProtocols(unittest.TestCase):
         paused_pkts = [ln for _, ln in self.h.udp.lines(mark_paused) if is_a_frame_cmd(ln)]
         self.assertEqual(paused_pkts, [], f"Zero A-frames allowed while PAUSED, got {paused_pkts}")
 
-        # Resume -> returns to LIFTED at held position, then E-STOP while waving
+        # Resume -> sends G 0 100 ... -> A 1..6 -> P0 in exact order, returns to LIFTED at held position
+        self.h.udp.clear()
         self.assertEqual(self.h.post("/api/power", {"action": "resume"})[0], 200)
         self.assertEqual(self.h.state()["power_state"], "LIFTED")
+        res_lines = [ln for _, ln in self.h.udp.lines()]
+        r_g0 = next((i for i, ln in enumerate(res_lines) if parse_g0_cmd(ln) is not None), None)
+        r_a = next((i for i, ln in enumerate(res_lines) if parse_udp_a_frame(ln) is not None), None)
+        r_p0 = next((i for i, ln in enumerate(res_lines) if ln == "P0"), None)
+        self.assertIsNotNone(r_g0, f"Expected G 0 on UDP resume, got {res_lines}")
+        self.assertIsNotNone(r_a, f"Expected A 1..6 on UDP resume, got {res_lines}")
+        self.assertIsNotNone(r_p0, f"Expected P0 on UDP resume, got {res_lines}")
+        assert r_g0 is not None and r_a is not None and r_p0 is not None
+        self.assertLess(r_g0, r_a, f"G 0 must precede A 1..6 on UDP resume: {res_lines}")
+        self.assertLess(r_a, r_p0, f"A 1..6 must precede P0 on UDP resume: {res_lines}")
         self.assertEqual(self.h.post("/api/wave", {"mode": "heave_sine", "amplitude": 0.6, "freq_hz": 0.6})[0], 200)
         time.sleep(0.15)
 
@@ -887,15 +978,25 @@ class TestMockHardwareWireProtocols(unittest.TestCase):
             self.assertEqual(len(parts), 3, f"Malformed CDC A-frame: {ln!r}")
             self.assertTrue(0 <= int(parts[2]) <= 65535)
 
-        # Pause -> P 1, Resume -> P 0
+        # Pause -> P 1, Resume -> G 0 100 ... -> A 1..6 -> P 0
         self.h.cdc.clear()
         self.assertEqual(self.h.post("/api/power", {"action": "pause"})[0], 200)
         self.assertTrue(self.h.cdc.wait_for(lambda lines: any(b.strip() == b"P 1" for _, b in lines), timeout=1.0))
         self.h.cdc.clear()
         self.assertEqual(self.h.post("/api/power", {"action": "resume"})[0], 200)
         self.assertTrue(self.h.cdc.wait_for(lambda lines: any(b.strip() == b"P 0" for _, b in lines), timeout=1.0))
+        cdc_res_lines = [ln for _, ln in self.h.cdc.lines()]
+        c_g0 = next((i for i, ln in enumerate(cdc_res_lines) if ln == expected_g0), None)
+        c_a = next((i for i, ln in enumerate(cdc_res_lines) if ln.startswith("A 1 ")), None)
+        c_p0 = next((i for i, ln in enumerate(cdc_res_lines) if ln == "P 0"), None)
+        self.assertIsNotNone(c_g0, f"Expected CDC G 0 on resume: {cdc_res_lines}")
+        self.assertIsNotNone(c_a, f"Expected CDC A 1..6 on resume: {cdc_res_lines}")
+        self.assertIsNotNone(c_p0, f"Expected CDC P 0 on resume: {cdc_res_lines}")
+        assert c_g0 is not None and c_a is not None and c_p0 is not None
+        self.assertLess(c_g0, c_a, f"CDC G 0 must precede A 1..6 on resume: {cdc_res_lines}")
+        self.assertLess(c_a, c_p0, f"CDC A 1..6 must precede P 0 on resume: {cdc_res_lines}")
 
-        # E-STOP while actively streaming: spy on termios.tcflush, verify 5x P 1, no truncated writes, zero trailing A-frames
+        # E-STOP while actively streaming: spy on termios.tcflush, verify 2x P 1, no truncated writes, zero trailing A-frames
         self.assertEqual(self.h.post("/api/wave", {"mode": "heave_sine", "amplitude": 0.7, "freq_hz": 0.7})[0], 200)
         time.sleep(0.15)
 
@@ -1046,6 +1147,7 @@ class TestMockHardwareWireProtocols(unittest.TestCase):
                 b"P 3\r",                                                                  # remote P 3 (must block!)
                 b"p 03\r",                                                                 # remote p 03 (must block!)
                 b"A 45000 45000 45000 45000 45000 45000 2000 30 25 25 25 25 5 88\r",       # mid-range gains & bad travel
+                b"A 1 42000\rA 2 42000\rA 3 42000\rA 4 42000\rA 5 42000\rA 6 42000\r",     # native USR-TCP232-T2 6-line batch
             ]
             for pkt in burst:
                 sender.sendto(pkt, ("127.0.0.1", proxy_port))
@@ -1054,20 +1156,25 @@ class TestMockHardwareWireProtocols(unittest.TestCase):
 
             captured = [ln for _, ln in self.h.udp.lines()]
             self.assertFalse(any(re.match(r"^P\s*0*3\b", ln, re.I) for ln in captured), f"Remote P3 leaked onto wire: {captured}")
-            a_frames = [ln for ln in captured if ln.startswith("A ")]
-            self.assertGreaterEqual(len(a_frames), 4, f"Expected >= 4 forwarded A frames, got {captured}")
+            a_frames = [ln for ln in captured if is_a_frame_cmd(ln)]
+            self.assertGreaterEqual(len(a_frames), 5, f"Expected >= 5 forwarded A frames (incl. native 6-line batch), got {captured}")
 
             t = self.h.state()["tuning"]
+            saw_g0 = False
             for raw in a_frames:
                 p = parse_udp_a_frame(raw)
                 assert p is not None
                 assert_udp_a_frame_bounds(self, p, raw)
-                self.assertEqual(p["travel"], t["travel"], f"Forwarded travel != tuning.travel in {raw!r}")
-                for gk in ("vel_limit", "accel", "gain", "response"):
-                    self.assertGreaterEqual(p[gk], 10, f"Gain {gk} dropped below 10 in {raw!r}")
-                    self.assertLessEqual(p[gk], t[gk], f"Gain {gk} exceeded tuning cap {t[gk]} in {raw!r}")
-                self.assertGreaterEqual(p["rpm_gain"], 0)
-                self.assertLessEqual(p["rpm_gain"], t["rpm_gain"])
+                if "travel" in p:
+                    saw_g0 = True
+                    self.assertEqual(p["travel"], t["travel"], f"Forwarded travel != tuning.travel in {raw!r}")
+                    self.assertEqual(p["vel_limit"], 100, f"Forwarded G 0 vel_limit must be pinned to 100 in {raw!r}")
+                    for gk in ("accel", "gain", "response"):
+                        self.assertGreaterEqual(p[gk], 10, f"Gain {gk} dropped below 10 in {raw!r}")
+                        self.assertLessEqual(p[gk], t[gk], f"Gain {gk} exceeded tuning cap {t[gk]} in {raw!r}")
+                    self.assertGreaterEqual(p["rpm_gain"], 0)
+                    self.assertLessEqual(p["rpm_gain"], t["rpm_gain"])
+            self.assertTrue(saw_g0, f"Expected proxy to emit clamped G 0 100 ... with forwarded A 1..6 frames: {a_frames}")
 
             # Remote P2 while live forwarding triggers safe Park!
             self.h.udp.clear()
@@ -1132,6 +1239,51 @@ class TestMockHardwareWireProtocols(unittest.TestCase):
                 st = self.h.state()
                 self.assertEqual(st["power_state"], "ESTOPPED")
                 self.assertFalse(st["armed"])
+
+    def test_macos_udp_ip_bound_if_pinning(self) -> None:
+        """Verify macOS UDP transport pins IP_BOUND_IF (25) to the selected NIC when bind IP is non-loopback."""
+        recorded_sockopts: list[tuple[int, int, Any]] = []
+        orig_discover = server.discover_hardware
+        orig_nametoindex = socket.if_nametoindex
+        orig_socket_cls = socket.socket
+        orig_platform = sys.platform
+
+        class _SpySocket:
+            def __init__(self, *a: Any, **kw: Any) -> None:
+                self._real = orig_socket_cls(*a, **kw)
+
+            def setsockopt(self, level: int, optname: int, value: Any) -> None:
+                recorded_sockopts.append((level, optname, value))
+                if not (level == socket.IPPROTO_IP and optname == 25):
+                    self._real.setsockopt(level, optname, value)
+
+            def bind(self, addr: Any) -> None:
+                self._real.bind(("127.0.0.1", 0))
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._real, name)
+
+        try:
+            server.discover_hardware = lambda: {"interfaces": [{"iface": "en6", "ip": "169.254.104.173"}]}  # type: ignore[assignment]
+            socket.if_nametoindex = lambda name: 17 if name == "en6" else 1  # type: ignore[assignment]
+            socket.socket = _SpySocket  # type: ignore[assignment]
+            sys.platform = "darwin"
+            self.h.rig.configure_transport(
+                "udp",
+                udp_ip="127.0.0.1",
+                udp_port=self.h.udp.port,
+                udp_bind_ip="169.254.104.173",
+            )
+            self.assertIn(
+                (socket.IPPROTO_IP, 25, struct.pack("I", 17)),
+                recorded_sockopts,
+                f"Expected IP_BOUND_IF=25 with ifindex 17 for en6, got {recorded_sockopts}",
+            )
+        finally:
+            server.discover_hardware = orig_discover  # type: ignore[assignment]
+            socket.if_nametoindex = orig_nametoindex  # type: ignore[assignment]
+            socket.socket = orig_socket_cls  # type: ignore[assignment]
+            sys.platform = orig_platform
 
     def test_hold_position_on_disarm_rearm_and_bench_uncheck(self) -> None:
         self.assertEqual(self.h.configure_udp()[0], 200)
@@ -1208,7 +1360,7 @@ class TestMockHardwareWireProtocols(unittest.TestCase):
             self.h.udp.clear()
             sender.sendto(b"A 33000 33000 33000 33000 33000 33000 0 0 40 40 40 40 0 40\r", ("127.0.0.1", proxy_port))
             self.assertTrue(
-                self.h.udp.wait_for(lambda pkts: any(b.startswith(b"A ") for _, b in pkts), timeout=1.0),
+                self.h.udp.wait_for(lambda pkts: any(is_a_frame_cmd(b.decode("ascii", "replace")) for _, b in pkts), timeout=1.0),
                 "Expected forwarded A-frame from FlyPT proxy",
             )
             # Stop proxy and immediately command a large heave move
@@ -1543,13 +1695,14 @@ class TestStatefulSafetyFuzzer(unittest.TestCase):
                         parsed = parse_udp_a_frame(cmd)
                         assert parsed is not None
                         assert_udp_a_frame_bounds(self, parsed, cmd)
-                        # Invariant 4 (on live UDP): travel matches tuning.travel (allow pre/post if tuning changed this step)
-                        valid_travels = {travel_before, post_tuning["travel"]}
-                        self.assertIn(
-                            parsed["travel"], valid_travels,
-                            f"{step_desc}: INVARIANT 4 VIOLATION — UDP A-frame travel={parsed['travel']} "
-                            f"not in {valid_travels} ({cmd!r}) history={history}",
-                        )
+                        # Invariant 4 (on live UDP): if batch includes G 0, travel matches tuning.travel
+                        if "travel" in parsed:
+                            valid_travels = {travel_before, post_tuning["travel"]}
+                            self.assertIn(
+                                parsed["travel"], valid_travels,
+                                f"{step_desc}: INVARIANT 4 VIOLATION — UDP G 0 travel={parsed['travel']} "
+                                f"not in {valid_travels} ({cmd!r}) history={history}",
+                            )
                         # Invariant 5: slew-rate check against previous live A-frame
                         if last_live_a is not None:
                             slew_eff = max(slew_before, post_slew, last_live_a[2])
@@ -1563,6 +1716,12 @@ class TestStatefulSafetyFuzzer(unittest.TestCase):
                                 f"{step_desc}: INVARIANT 5 VIOLATION — UDP slew jump: {vios} history={history}",
                             )
                         last_live_a = (ts, parsed["axes"], max(slew_before, post_slew))
+                    elif cmd.startswith("G 0 "):
+                        g0 = parse_g0_cmd(cmd)
+                        assert g0 is not None and not g0.get("malformed")
+                        self.assertEqual(g0["vel_limit"], 100)
+                        valid_travels = {travel_before, post_tuning["travel"]}
+                        self.assertIn(g0["travel"], valid_travels, f"{step_desc}: UDP G 0 travel={g0['travel']} not in {valid_travels}")
                     elif cmd in ("P2", "P 2", "P 1", "P3", "P 3"):
                         last_live_a = None
 
@@ -1578,6 +1737,11 @@ class TestStatefulSafetyFuzzer(unittest.TestCase):
                             f"{step_desc}: INVARIANT 1 VIOLATION — CDC A-frame {cmd!r} transmitted while in "
                             f"forbidden state (since {forbidden_since_ts:.4f}, pkt ts={ts:.4f}) history={history}"
                         )
+                    elif cmd.startswith("G 0 "):
+                        g0 = parse_g0_cmd(cmd)
+                        assert g0 is not None and not g0.get("malformed"), f"{step_desc}: Malformed CDC G 0: {cmd!r}"
+                        self.assertEqual(g0["vel_limit"], 100, f"{step_desc}: CDC G 0 vel_limit != 100: {cmd!r}")
+                        self.assertTrue(20 <= g0["travel"] <= 100, f"{step_desc}: CDC G 0 travel out of [20,100]: {cmd!r}")
 
                 # Update forbidden-state tracking for next window
                 in_forbidden = (post_tr != "sim") and ((not post_armed) or (post_pstate != "LIFTED"))

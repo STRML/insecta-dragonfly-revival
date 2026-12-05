@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Configure and verify a Track A (Insecta 0.4.8-dev) ODrive board over USB (legacy odrive 0.4.12)."""
+"""Configure and verify a Track A (Insecta 0.4.8-dev) ODrive board over USB (legacy odrive 0.4.12).
+
+Run on macOS with the durable legacy Fibre v0.1 venv:
+  DYLD_LIBRARY_PATH=/opt/homebrew/lib ~/.cache/insecta/odrive04-venv/bin/python3.11 tools/track_a_configure.py --board 56
+"""
 
 import argparse
 import json
@@ -150,7 +154,7 @@ def main() -> int:
             print(f"  reboot() disconnect (expected): {type(exc).__name__}: {exc!r}")
         time.sleep(3.5)
         print("Reconnecting after reboot to verify persisted NVM...")
-        odrv = odrive.find_any(timeout=args.timeout)
+        odrv = odrive.find_any(serial_number=f"{expected:012X}", timeout=args.timeout)
         print("--- AFTER REBOOT ---")
         print_summary(odrv)
     else:

@@ -185,7 +185,7 @@
     return {
       v: 1,
       pose: serverState ? { ...serverState.pose } : { surge: 0, sway: 0, heave: 0, roll: 0, pitch: 0, yaw: 0 },
-      tuning: serverState ? { ...serverState.tuning } : { vel_limit: 40, accel: 40, gain: 50, response: 50, rpm_gain: 0, travel: 40 },
+      tuning: serverState ? { ...serverState.tuning } : { vel_limit: 100, accel: 40, gain: 50, response: 50, rpm_gain: 0, travel: 100 },
       tactile: serverState ? { ...serverState.tactile } : { rpm: 0, throttle: 0, bumps: [0, 0, 0, 0] },
     };
   }

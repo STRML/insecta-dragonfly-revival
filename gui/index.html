@@ -33,9 +33,9 @@
     </div>
 
     <div class="power-controls">
-      <button class="btn btn-lift" id="btnLift" title="Send P3 (Lift to center — requires ARM + confirmation on real hardware; 6s homing lockout)">P3 Lift</button>
+      <button class="btn btn-lift" id="btnLift" title="Send P3 (Lift to center — requires ARM + confirmation on real hardware; 10s lift-settle lockout)">P3 Lift</button>
       <button class="btn btn-park" id="btnPark" title="Send P2 (Smooth retract to bottom park)">P2 Park <span class="kbd">P</span></button>
-      <button class="btn" id="btnPause" title="Freeze motion stream at current setpoint (P 1 on USB CDC; holds output on UDP)">Freeze</button>
+      <button class="btn" id="btnPause" title="Freeze motion stream at current setpoint (P 1 on USB CDC; stops A stream -> 150ms hold_zero on UDP)">Freeze</button>
       <button class="btn" id="btnResume" title="Resume motion from PAUSED state only (requires confirmation on hardware)" disabled>Resume</button>
       <span class="estop-spacer"></span>
       <button class="btn btn-estop" id="btnEstop" title="Software E-Stop: disarm, kill cal/waves, send 5x stop frames (Space / Esc) — NOT a hardware AC mains cutoff">E-STOP <span class="kbd">Space</span></button>
@@ -265,7 +265,7 @@
             <label for="trMode">Mode</label>
             <select id="trMode">
               <option value="sim">Simulation / Dry-Run (No Hardware)</option>
-              <option value="udp">Ethernet UDP Broadcast (All 3 Boards, Port 20108)</option>
+              <option value="udp">Ethernet UDP Broadcast (All 3 Boards, USR-TCP232-T2 Port 20108)</option>
               <option value="cdc">Direct USB CDC Serial (Single Board)</option>
             </select>
           </div>
@@ -278,7 +278,7 @@
             <input type="text" id="trUdpIp" value="255.255.255.255">
           </div>
           <div class="field">
-            <label for="trUdpBind">Local Bind Interface (pick en6 on macOS!)</label>
+            <label for="trUdpBind">Local Bind Interface (auto-selects en6 on macOS via IP_BOUND_IF)</label>
             <select id="trUdpBind"><option value="0.0.0.0">0.0.0.0 (All interfaces — Wi-Fi risk on macOS)</option></select>
           </div>
         </div>
@@ -296,12 +296,12 @@
           <input type="range" id="slewLimit" min="2000" max="25000" step="500" value="10000">
         </div>
         <div class="safety-box" style="margin:0 0 12px;">
-          <strong>Hardware E-Stop Reminder:</strong> Software E-Stop (<span class="kbd">Space</span>/<span class="kbd">Esc</span>) disarms output, kills calibration, and sends 5&times; stop frames (<code>P2</code> smooth park on UDP, <code>P 1</code> freeze on USB CDC), but cannot recover a hung ODrive or OS freeze. Always keep a physical AC mains cutoff within reach (see <code>kb/hardware/e-stop-design.md</code>).
+          <strong>Hardware E-Stop Reminder:</strong> Software E-Stop (<span class="kbd">Space</span>/<span class="kbd">Esc</span>) disarms output, kills calibration, and sends stop frames (5&times; <code>P2</code> park on UDP, 2&times; <code>P 1</code> freeze on USB CDC), but cannot recover a hung ODrive or OS freeze. Always keep a physical AC mains cutoff within reach (see <code>kb/hardware/e-stop-design.md</code>).
         </div>
 
         <div class="section-label">FlyPT Mover (Win11 VM) UDP Safety Proxy</div>
         <p style="margin:0 0 8px; color:var(--muted); font-size:12px;">
-          Point FlyPT Mover in Win11 Parallels at your Mac host IP (e.g. <code>10.211.55.2</code>) on the listen port below. Proxy clamps travel, enforces slew-rate limiting, caps incoming gains to your Tab 2 safe tuning, blocks remote <code>P3</code> lift, and gives instant <code>Space</code> E-stop override.
+          Point FlyPT Mover in Win11 Parallels at your Mac host IP (e.g. <code>10.211.55.2</code>) on the listen port below. Proxy accepts both 14-arg Mover and native <code>A 1..6</code> frames, translates to native <code>USR-TCP232-T2</code> <code>G 0 100</code> + <code>A 1..6</code> batches, clamps travel, enforces slew-rate limiting, caps incoming gains to Tab 2 safe tuning, blocks remote <code>P3</code> lift, and gives instant <code>Space</code> E-stop override.
         </p>
         <div class="field-grid" style="margin-bottom:10px;">
           <div class="field">
@@ -345,7 +345,7 @@
 
         <div class="section-label">Raw ASCII Command &amp; Wire Log (Mutating Commands Require Detached Bench Mode)</div>
         <div class="row-inline" style="margin-bottom:8px;">
-          <input type="text" id="rawCmd" placeholder="e.g. c8, C 8 0, G 0 40 40 50 50 0 40" style="flex:1" dir="auto">
+          <input type="text" id="rawCmd" placeholder="e.g. c8, C 8 0, G 0 100 40 50 50 0 100" style="flex:1" dir="auto">
           <button class="btn btn-sm btn-primary" id="btnSendRaw">Send</button>
         </div>
         <div class="console" id="wireLog"></div>

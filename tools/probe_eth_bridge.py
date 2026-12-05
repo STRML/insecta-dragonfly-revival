@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Read-only discovery probe for the Dragonfly Ethernet-to-UART bridge (e.g., USR-TCP232-T2)."""
+"""Read-only discovery probe for the Dragonfly Ethernet-to-UART bridge (confirmed transparent USR-TCP232-T2)."""
 
 import argparse
 import select
 import socket
+import struct
 import subprocess
+import sys
 import time
 
 # Standard USR-IOT UDP discovery probes (safe read-only query frames)
@@ -16,13 +18,20 @@ PROBES = [
 ]
 
 
-def probe_broadcast(bind_ip: str, timeout: float) -> list[tuple[str, tuple[str, int], bytes]]:
+def _bind_iface_darwin(sock: socket.socket, iface: str) -> None:
+    if sys.platform == "darwin" and iface:
+        idx = socket.if_nametoindex(iface)
+        sock.setsockopt(socket.IPPROTO_IP, 25, struct.pack("I", idx))
+
+
+def probe_broadcast(bind_ip: str, timeout: float, iface: str = "") -> list[tuple[str, tuple[str, int], bytes]]:
     responses: list[tuple[str, tuple[str, int], bytes]] = []
     sockets = []
     for label, port, payload in PROBES:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        _bind_iface_darwin(sock, iface)
         sock.bind((bind_ip, 0))
         sock.setblocking(False)
         for dest in ("255.255.255.255", "169.254.255.255"):
@@ -49,11 +58,12 @@ def probe_broadcast(bind_ip: str, timeout: float) -> list[tuple[str, tuple[str, 
     return responses
 
 
-def probe_udp_c8(bind_ip: str, timeout: float) -> list[tuple[tuple[str, int], bytes]]:
+def probe_udp_c8(bind_ip: str, timeout: float, iface: str = "") -> list[tuple[tuple[str, int], bytes]]:
     """Send read-only Insecta 'c8\\r' serial query to UDP 20108 (never moves motors)."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    _bind_iface_darwin(sock, iface)
     sock.bind((bind_ip, 0))
     sock.setblocking(False)
     for dest in ("255.255.255.255", "169.254.255.255"):
@@ -86,7 +96,7 @@ def main() -> int:
     args = ap.parse_args()
 
     print(f"Probing Ethernet bridge on {args.iface} ({args.bind_ip})...")
-    res = probe_broadcast(args.bind_ip, args.timeout)
+    res = probe_broadcast(args.bind_ip, args.timeout, args.iface)
     if res:
         for label, addr, data in res:
             print(f"  [REPLY] {label} from {addr}: hex={data.hex()} ascii={data!r}")
@@ -95,7 +105,7 @@ def main() -> int:
 
     if args.send_c8:
         print("Sending read-only 'c8\\r' to UDP 20108...")
-        c8_res = probe_udp_c8(args.bind_ip, args.timeout)
+        c8_res = probe_udp_c8(args.bind_ip, args.timeout, args.iface)
         if c8_res:
             for addr, data in c8_res:
                 print(f"  [c8 REPLY] from {addr}: {data!r}")

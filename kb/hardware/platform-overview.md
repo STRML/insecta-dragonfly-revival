@@ -18,7 +18,7 @@ Y-shaped 3-arm sheet-metal / CNC base with central triangular electronics/PSU ba
 - **Top / Rear arm (Power Socket end):** `Axis-1` (left) and `Axis-2` (right)
 - **Bottom-Right arm:** `Axis-3` (upper/forward) and `Axis-4` (lower/outer)
 - **Bottom-Left arm:** `Axis-6` (upper/forward) and `Axis-5` (lower/outer)
-- **Central triangular housing:** Holds the toroidal power transformer, dual rectifier/capacitor PCB banks, three ODrive v3.6-24V boards, brake resistors, and the Ethernet-to-UART bridge.
+- **Central triangular housing:** Holds the toroidal power transformer, dual rectifier/capacitor PCB banks, three ODrive v3.6-24V boards, brake resistors, and the confirmed transparent **`USR-TCP232-T2`** Ethernet-to-UART4 bridge.
 
 ### Upper Platform (`DragonFly_Info base/Platform.png`)
 Tapered cockpit deck with front wing-style dash mounts and narrow rear tail mount:
@@ -26,7 +26,7 @@ Tapered cockpit deck with front wing-style dash mounts and narrow rear tail moun
 - **Front-Right wing (`Dash` right):** `Axis-2` (front) and `Axis-3` (rear)
 - **Rear tail:** `Axis-5` (left) and `Axis-4` (right)
 
-> **Important Orientation Note (PeterW PeterW Dragonfly layout analysis):**
+> **Important Orientation Note (PeterW Dragonfly layout analysis):**
 > Notice that `DragonFly.Mover` (3.5.3) shifted the Mover actuator keys by one index (`key0=Axis2a`, `key1=Axis3a`, `key2=Axis4a`, `key3=Axis5a`, `key4=Axis6a`, `key5=Axis1a`), whereas PeterW FlyPT 3.6.0 Beta native-ODrive profile (3.6.0 Beta) uses `Axis1a`..`Axis6a` sequentially and maps them onto ODrive COM ports as `(Axis6, Axis1)`, `(Axis2, Axis3)`, `(Axis4, Axis5)`. Always verify physical actuator numbering before enabling motion!
 
 ---
