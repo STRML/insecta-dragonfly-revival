@@ -44,7 +44,7 @@ All three boards were found on mainline `0.5.6` and flashed cleanly over USB DFU
 
 ## Step A.3 — Standardize Configurations Across All Three Boards *(Completed Dec 2–3, 2026)*
 
-Generated clean, unified JSONs under `build/configs/track-a-insecta-0.4.8/` (`board12-unified.json`, `board34-unified.json`, `board56-axis5-calibrated.json`) via `tools/generate_insecta_configs.py` where **every non-calibration parameter is identical across all 6 axes**, eliminating the lag/height mismatches found in `kb/hardware/board-inventory-and-configs.md`:
+Generated clean, unified JSONs under `build/configs/track-a-insecta-0.4.8/` (`board12-unified.json`, `board34-unified.json`, `board56-uncalibrated.json`) via `tools/generate_insecta_configs.py`, plus `board56-axis5-calibrated.json`, which the generator does not write (see `plans/04-tooling-and-automation.md`), where **every non-calibration parameter is identical across all 6 axes**, eliminating the lag/height mismatches found in `kb/hardware/board-inventory-and-configs.md`:
 
 | Parameter | Unified Target Value | Reason |
 |---|---|---|

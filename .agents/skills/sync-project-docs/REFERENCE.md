@@ -8,7 +8,7 @@
 | **Knowledge Base** | `kb/index.md`, `kb/firmware/{protocol-udp-and-uart,insecta-vs-stock-odrive-0.4.8,insecta-odrive-0.4.8-analysis,serial-lock-and-cloning,migration-stock-0.5.x-and-wip-6dof}.md`, `kb/hardware/{board-inventory-and-configs,electronics-and-power,actuators-and-motors,platform-overview,e-stop-design}.md`, `kb/procedures/{calibration-insecta-2021,flypt-mover-profiles,setup-native-odrive-3.6-peterw}.md`, `kb/history/{timeline,company-robson-cnc-insecta,ecosystem-simnerve-thorax-taurus}.md`, `kb/communications/{community-threads-summary,correspondence-technical-summary}.md` | Verified hardware IDs (`ODrive v3.6-24V`, `AS5047P-TS_EK_AB V5.0`, transparent `USR-TCP232-T2`), 5 `0.4.8-dev` firmware bugs, native UDP-to-UART4 protocol, calibration/E-stop details. |
 | **Plans** | `plans/README.md`, `plans/00-hardware-audit-and-bench-prep.md`, `plans/01-track-a-revive-insecta-0.4.8.md`, `plans/02-track-b-open-source-odrive-0.5.6.md`, `plans/03-calibration-and-bringup-checklist.md`, `plans/04-tooling-and-automation.md`, `plans/05-sams-rig-checklist.md` | Track A tuning (`100 40 50 50 0 100`), `>= 25 s` post-boot homing, `10 s` `P 3` lift-settle lockout, `USR-TCP232-T2` native `A 1..6` + `G 0 100` framing, measured `20.4-21.4 V` idle bus, completed DFU/bringup state. |
 | **Apps, Profiles & Tools** | `gui/{server.py,index.html,app.js,styles.css}`, `build/profiles/DragonFly-TrackA-Safe.Mover`, `build/configs/track-a-insecta-0.4.8/*.json`, `build/configs/track-b-odrive-0.5.6-24v/*.json`, `build/insecta-0.4.8/*`, `build/odrive-0.5.6-24v/*`, `my_config.json`, `tools/{udp_rig_test.py,audit_board_dumps.py,generate_insecta_configs.py,patch_insecta_fw.py,build_odrive_056_24v.py,probe_odrive.py,probe_eth_bridge.py,track_a_configure.py}` | `gui/app.js` fallback objects & tooltips, `G 0 100` + atomic 6-line `A 1..6` UDP framing, `A -> 20ms -> P0` unlatch, macOS `IP_BOUND_IF` (`25`) + auto-`en6`, both UDP & Serial blocks in `.Mover`, durable venv `~/.cache/insecta/odrive04-venv`. |
-| **Tests & Media** | `tests/test_gui_safety.py`, `photos/*.jpg`, `.agents/skills/sync-project-docs/{SKILL.md,REFERENCE.md}` | Wire parsers (`parse_g0_cmd`, `parse_udp_a_frame`), `A -> P0` & native proxy & `IP_BOUND_IF` assertions, safety invariants (`vel_limit == 100`, `travel` in `[20, 100]`, zero `x` on UDP, slew rate, CSRF/Host/Origin, watchdog), zero EXIF/GPS in `photos/*.jpg`. |
+| **Tests & Media** | `tests/test_gui_safety.py`, `tests/test_tools.py`, `photos/*.jpg`, `.agents/skills/sync-project-docs/{SKILL.md,REFERENCE.md}` | Wire parsers (`parse_g0_cmd`, `parse_udp_a_frame`), `A -> P0` & native proxy & `IP_BOUND_IF` assertions, safety invariants (`vel_limit == 100`, `travel` in `[20, 100]`, zero `x` on UDP, slew rate, CSRF/Host/Origin, watchdog), zero EXIF/GPS in `photos/*.jpg`. |
 | **Read-Only Archives** | `odrive/`, `DragonFly_Info base/`, `reference/` | **NEVER EDIT.** Cite as historical evidence only. |
 
 ## 2. Known Stale-Assumption Grep Checklist
@@ -87,8 +87,9 @@ grep -q "A 1 &lt;Axis1a&gt;&lt;13&gt;" build/profiles/DragonFly-TrackA-Safe.Move
 # 6. Dry-run CLI wire checks
 python3 -B tools/udp_rig_test.py udp p3 --iface en6 --dry-run
 python3 -B tools/udp_rig_test.py udp center --iface en6 --dry-run
+python3 -B tools/udp_rig_test.py udp nudge --axis 5 --iface en6 --dry-run
 python3 -B tools/udp_rig_test.py serial-a --port /dev/null c80 --dry-run
 
 # 7. Full safety & stateful fuzzer suite (requires loopback + PTYs)
-python3 -B -m unittest -v tests/test_gui_safety.py
+python3 -B -m unittest -v tests/test_gui_safety.py tests/test_tools.py
 ```

@@ -32,15 +32,16 @@ Rather than doing error-prone hex editing, manual JSON tweaking, or blind serial
 **Purpose:** Generate clean, diffable JSON configs under `build/configs/track-a-insecta-0.4.8/` for Boards 1–2, 3–4, and 5–6:
 - Sets uniform `trav_upper_lim = 140000`, `vel_limit = 204800`, `vel_ramp_rate = 460800`, `current_cont/peak = 40/70 A`, `current_lim = 70 A`, `rpm_gain`, `dc_bus_overvoltage_trip_level = 25.92 V` *(note: `current_max` is also aligned to `75.0` for cleanliness, though `0.4.8-dev` uses `current_lim` at `0x0800f2a0`)*.
 - Sets per-board `drive_id` (`120`, `121`, `122`).
-- Supports `--bench-safe` flag (caps `vel_limit` and `current_lim` low for initial Gate 2/3 testing) and `--preserve-calibration <json>` (retains existing motor R/L & encoder offsets for untouched boards).
+- Takes no flags. Each run writes the unified, bench-safe (low `vel_limit` and `current_lim` for Gate 2/3 testing), and uncalibrated variants. Boards 1–2 and 3–4 keep their own motor R/L and encoder offsets.
+- Does **not** write `board56-axis5-calibrated.json`. Its `axis1` block still says `pre_calibrated = false`, `offset = 0`, so loading it erases Axis 6's calibrated offset (`-3638`).
 
 ---
 
 ## Tool 4: `tools/udp_rig_test.py` (Safe Interactive UDP & Serial Bench Tester)
 
 **Purpose:** Send single, explicit, rate-limited commands without launching full FlyPT Mover:
-- **Track A UDP mode (`255.255.255.255:20108` over transparent `USR-TCP232-T2`, supports `--iface en6` macOS `IP_BOUND_IF`):** `p3` (`G 0 100 40 50 50 0 100\rP3\r`), `p2`, `center` / `nudge` (`G 0` + atomic 6-line `A 1..6` + `20 ms` + `P0` unlatch, then `>= 5 ms` streaming), and instant `Ctrl-C` → sends `P2\r` park! Supports `--dry-run` for zero-hardware wire verification.
-- **Track A USB CDC / UART mode (`460800` baud):** `c8`, `c80` (`C 8 0`), `c81` (`C 8 1`), `c70` (`C 7 0`), `c71` (`C 7 1`), `p3`, `p2`, and `move` (uses native `G 0` + `A <axis> <u16>` + `P 0` because firmware `x` at `0x0802169c` sets `vel_setpoint = 0` and cannot move the shaft).
+- **Track A UDP mode (`255.255.255.255:20108` over transparent `USR-TCP232-T2`, supports `--iface en6` macOS `IP_BOUND_IF`):** `p3` (`G 0 100 40 50 50 0 100\rP3\r`), `p2`, `center` (six-axis `A 1..6` batch), and `nudge` (one `A <axis>` line; the other axes hold). `center` and `nudge` send `G 0` + `A` + `20 ms` + `P0`, then stream at `>= 5 ms`. Both need `--at-center`, because a parked rig would jump to mid-height. `p2` and `Ctrl-C` send `P2\r` 3 times. Supports `--dry-run` for zero-hardware wire verification.
+- **Track A USB CDC / UART mode (`460800` baud):** `c8`, `c80` (`C 8 0`), `c81` (`C 8 1`), `c70` (`C 7 0`), `c71` (`C 7 1`), `p3`, `p2`, and `move` (uses native `G 0` + `A <axis> <u16>` + `P 0`, then repeats `A` for `--duration` seconds to keep the 150 ms latch open; it avoids `x` because firmware `x` at `0x0802169c` sets `vel_setpoint = 0` and cannot move the shaft).
 - **Track B native ODrive ASCII mode (`115200` baud):** Send `r vbus_voltage`, `r axis0.error`, and clamped `p 0 <turns>` steps with hard software ceiling check (`<= 34.0` turns).
 
 ---
@@ -55,4 +56,4 @@ Rather than doing error-prone hex editing, manual JSON tweaking, or blind serial
 
 - **`tools/probe_odrive.py`:** Read-only USB ODrive probe (serial, `hw_version`, `fw_version`, `vbus_voltage`, motor/encoder calibration, error dump).
 - **`tools/probe_eth_bridge.py`:** Ethernet interface & UDP `20108` / USR-IOT discovery probe.
-- **`tools/track_a_configure.py`:** Legacy Fibre v0.1 (`~/.cache/insecta/odrive04-venv`) configurator for Track A `0.4.8-dev` boards (`--safe-idle-boot`, `--test-index`, `--enable-startup`, `--save`).
+- **`tools/track_a_configure.py`:** Legacy Fibre v0.1 (`~/.cache/insecta/odrive04-venv`) configurator for Track A `0.4.8-dev` boards (`--safe-idle-boot`, `--test-index`, `--enable-startup`, `--save`). It refuses a config whose `drive_id` belongs to another board, reads every field back before saving and after reboot, and exits non-zero if anything differs.

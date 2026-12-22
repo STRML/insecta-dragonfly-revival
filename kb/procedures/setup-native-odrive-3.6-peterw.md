@@ -45,6 +45,7 @@ Key values preloaded in `my_config.json` (extracted from Sam's Insecta JSONs by 
 - `motor.config.pole_pairs = 4`
 - `motor.config.calibration_current = 36.0`, `current_lim = 70.0`, `requested_current_range = 75.0`, `resistance_calib_max_voltage = 5.0`
 - `motor.config.current_control_bandwidth = 1000.0`
+- `controller.config.vel_limit = 50.0`, `trap_traj.config.vel_limit = 50.0` turns/s (originally `400` and `200`; 50 turns/s is 750 mm/s at 15 mm pitch)
 - `encoder.config.cpr = 4096`, `use_index = True`, `pre_calibrated = False`
 - `config.brake_resistance = 0.47`, `enable_brake_resistor = True`
 - `config.dc_bus_overvoltage_ramp_start = 25.0`, `ramp_end = 26.0`, `trip_level = 30.0`, `undervoltage_trip_level = 8.0`
