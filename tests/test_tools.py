@@ -175,6 +175,11 @@ class TestTrackAConfigure(unittest.TestCase):
         res, calls = self.run_cfg("--config", str(self.cfg), "--save", FAKE_FAIL_SAVE="1")
         self.assertEqual((res.returncode, calls), (1, ["save"]), res.stdout)
 
+    def test_unsaved_write_says_so(self) -> None:
+        res, calls = self.run_cfg("--enable-startup")
+        self.assertEqual((res.returncode, calls), (0, []), res.stdout)
+        self.assertIn("NOT SAVED", res.stdout)
+
     def test_config_missing_after_reboot_is_an_error(self) -> None:
         for mode, reason in (("no_reboot", "never rebooted"), ("no_nvm", "factory defaults"), ("reverts", "axis1.controller.config.vel_limit")):
             with self.subTest(mode=mode):

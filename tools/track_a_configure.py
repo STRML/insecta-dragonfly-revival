@@ -110,7 +110,7 @@ def main() -> int:
     ap.add_argument("--config", type=Path, help="JSON config file to restore")
     boot = ap.add_mutually_exclusive_group()
     boot.add_argument("--safe-idle-boot", action="store_true", help="Force all startup_* flags False (zero motion on reboot)")
-    boot.add_argument("--enable-startup", action="store_true", help="Enable startup_encoder_index_search + startup_closed_loop_control and save")
+    boot.add_argument("--enable-startup", action="store_true", help="Enable startup_encoder_index_search + startup_closed_loop_control (add --save to keep it)")
     ap.add_argument("--test-index", choices=["axis0", "axis1", "both"], help="Run index search + closed-loop check on specified axis")
     ap.add_argument("--save", action="store_true", help="Call save_configuration() and wait for reboot")
     ap.add_argument("--timeout", type=float, default=30.0)
@@ -220,6 +220,8 @@ def main() -> int:
     else:
         print("--- AFTER ---")
         print_summary(odrv)
+        if wanted:
+            print("NOT SAVED: these settings are in RAM only and are lost at power-off. Add --save to keep them.")
 
     return 0
 
