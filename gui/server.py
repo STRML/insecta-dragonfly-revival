@@ -54,9 +54,7 @@ from urllib.parse import urlparse
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GUI_DIR = Path(__file__).resolve().parent
-_DURABLE_LEGACY_PY = Path.home() / ".cache/insecta/odrive04-venv/bin/python3.11"
-_TMP_LEGACY_PY = Path("/tmp/odrive04-venv/bin/python3.11")
-LEGACY_PY = _DURABLE_LEGACY_PY if _DURABLE_LEGACY_PY.exists() else _TMP_LEGACY_PY
+LEGACY_PY = Path.home() / ".cache/insecta/odrive04-venv/bin/python3.11"
 
 STATIC_ALLOWLIST = {"index.html", "app.js", "styles.css"}
 READONLY_QUERY_ALLOWLIST = {"c8", "C 8 0", "C 8 1", "C 7 0", "C 7 1"}
@@ -108,6 +106,8 @@ def _validate_ascii_line(cmd: str) -> str:
         raise ValueError("Empty command")
     if any(ord(c) < 32 or ord(c) > 126 for c in clean):
         raise ValueError("Command contains forbidden control or non-ASCII characters")
+    if "!" in clean:
+        raise ValueError("Command contains '!', which the firmware reads as end of line (0x080219ee)")
     if len(clean) > 200:
         raise ValueError("Command too long")
     return clean
@@ -1139,6 +1139,19 @@ class RigController:
             if restored:
                 self._crushed_over.discard(link_id)
         return restored
+
+    def send_console(self, cmd: str, epoch: int | None) -> list[str]:
+        """Send one raw console command. `x` overwrites vel_limit, so Park has to restore it just as after P 1."""
+        slows_park = cmd[:1].lower() == "x"
+        if slows_park:
+            self._mark_crushed()
+        ok, replies = self.send_raw(cmd, expect_reply=True, require_epoch=epoch)
+        if slows_park:
+            self._mark_crushed()
+        self.broadcast_state()
+        if not ok:
+            raise RuntimeError(f"Command TX failed: {cmd}")
+        return replies
 
     def _start_descent_timer(self) -> None:
         if self._raised_over in (None, self._link_id()):
@@ -2442,11 +2455,7 @@ class Handler(BaseHTTPRequestHandler):
                         raise PermissionError("Blocked 'x' over UDP: broadcast 'x' would move 3 boards simultaneously! Switch to USB CDC.")
                     RIG._bench_move_until = time.monotonic() + 10.0
                     epoch = RIG._tx_epoch
-                ok, replies = RIG.send_raw(f"x {motor} {pos:.1f} {speed:.1f}", expect_reply=True, require_epoch=epoch)
-                RIG.broadcast_state()
-                if not ok:
-                    raise RuntimeError("x move TX failed")
-                self._send_json({"ok": True, "replies": replies})
+                self._send_json({"ok": True, "replies": RIG.send_console(f"x {motor} {pos:.1f} {speed:.1f}", epoch)})
                 return
 
             if path == "/api/wave":
@@ -2488,14 +2497,12 @@ class Handler(BaseHTTPRequestHandler):
                             raise PermissionError("Blocked raw 'A' command in console (bypasses power-state, slew-rate, and travel guards). Use Pose/Axis sliders.")
                         if lead == "X" and RIG.transport == "udp":
                             raise PermissionError("Blocked raw 'x' over UDP: broadcast 'x' would affect 3 boards at once!")
+                        if lead == "C" and RIG.transport != "sim" and RIG.rig_raised():
+                            raise PermissionError("Blocked raw 'C' while rig is elevated/descending (C 3 calibrates at 36A, C 4 rewrites the travel limit). Park first.")
                         if lead == "G" and RIG.transport != "sim" and RIG.rig_raised():
                             raise PermissionError("Blocked raw 'G' while rig is elevated/descending (bypasses Travel Scale & vdiv guards). Use Tab 2 when PARKED.")
                     epoch = None if cmd in READONLY_QUERY_ALLOWLIST else RIG._tx_epoch
-                ok, replies = RIG.send_raw(cmd, expect_reply=True, require_epoch=epoch)
-                RIG.broadcast_state()
-                if not ok:
-                    raise RuntimeError(f"Command TX failed: {cmd}")
-                self._send_json({"ok": True, "replies": replies})
+                self._send_json({"ok": True, "replies": RIG.send_console(cmd, epoch)})
                 return
 
             if path == "/api/proxy":

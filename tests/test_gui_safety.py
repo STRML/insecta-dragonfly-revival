@@ -2401,6 +2401,30 @@ class TestRigHeightAndLatchRecovery(unittest.TestCase):
         self.assertTrue(self.h.cdc.wait_for(lambda p: sum(b.strip() == b"P 2" for _, b in p) == 3))
         self.assertTrue(self.cdc_commands()[0].startswith("G 0 100"), self.cdc_commands())
 
+    def test_console_cannot_smuggle_or_run_unsafe_commands_while_raised(self) -> None:
+        self.lift("cdc")
+        self.assertEqual(self.h.post("/api/safety", {"detached_bench_mode": True})[0], 200)
+        self.h.cdc.clear()
+        for cmd, status in (("E2 0.5!P 3", 400), ("C 8 0!P 3", 400), ("C 3 0", 403), ("C 4 0", 403)):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.h.post("/api/query", {"cmd": cmd})[0], status)
+        time.sleep(0.05)
+        self.assertEqual([ln for _, ln in self.h.cdc.lines() if not ln.startswith("A ")], [])
+        self.assertEqual(self.h.post("/api/query", {"cmd": "C 8 0"})[0], 200)
+
+    def test_park_after_a_slow_x_move_restores_speed_first(self) -> None:
+        moves = {"/api/test_move": {"motor": 0, "pos": 100.0, "speed": 100.0}, "/api/query": {"cmd": "x 0 100 1"}}
+        for path, body in moves.items():
+            with self.subTest(path=path):
+                self.lift("cdc")
+                self.assertEqual(self.h.post("/api/safety", {"detached_bench_mode": True})[0], 200)
+                self.assertEqual(self.h.post(path, body)[0], 200)
+                self.h.cdc.clear()
+                self.assertEqual(self.power("park")[0], 200)
+                self.assertTrue(self.h.cdc.wait_for(lambda p: sum(b.strip() == b"P 2" for _, b in p) == 3))
+                self.assertTrue(self.cdc_commands()[0].startswith("G 0 100"), self.cdc_commands())
+                self.h.settle_descent_now()
+
     def test_second_disarm_does_not_cancel_the_first_stop(self) -> None:
         self.assertEqual(self.h.configure_cdc()[0], 200)
         self.arm()
