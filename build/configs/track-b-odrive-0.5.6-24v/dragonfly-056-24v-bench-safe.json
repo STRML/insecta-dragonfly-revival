@@ -207,7 +207,7 @@
       "config": {
         "accel_limit": 200.0,
         "decel_limit": 50.0,
-        "vel_limit": 200.0
+        "vel_limit": 50.0
       }
     }
   },
@@ -419,7 +419,7 @@
       "config": {
         "accel_limit": 200.0,
         "decel_limit": 50.0,
-        "vel_limit": 200.0
+        "vel_limit": 50.0
       }
     }
   },

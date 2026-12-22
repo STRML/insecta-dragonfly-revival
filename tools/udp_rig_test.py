@@ -37,6 +37,13 @@ KEEPALIVE_S = 0.05
 TRACK_B_MAX_TURNS = 34.0  # 34 turns * 15 mm = 510 mm hard safety ceiling
 
 
+def seconds(text: str) -> float:
+    val = float(text)
+    if not 0.0 < val <= 600.0:
+        raise argparse.ArgumentTypeError("must be between 0 and 600 seconds")
+    return val
+
+
 def build_track_a_tuning(
     vel_lim: int = 100,
     accel_lim: int = 40,
@@ -240,7 +247,7 @@ def main() -> int:
     p_udp.add_argument("--at-center", action="store_true", help="Confirm the rig is already lifted to center (required for center/nudge)")
     p_udp.add_argument("--axis", type=int, default=1, help="Axis 1..6 for nudge (only this axis is commanded)")
     p_udp.add_argument("--delta", type=int, default=1000, help="16-bit offset from 32767 for nudge")
-    p_udp.add_argument("--duration", type=float, default=2.0)
+    p_udp.add_argument("--duration", type=seconds, default=2.0)
     p_udp.add_argument("--interval-ms", type=float, default=5.0)
     p_udp.add_argument("--vel", type=int, default=100, help="Pinned >=100 (0x0802068a vdiv bug makes <100 FASTER)")
     p_udp.add_argument("--accel", type=int, default=40)
@@ -255,7 +262,7 @@ def main() -> int:
     p_sa.add_argument("--baud", type=int, default=460800)
     p_sa.add_argument("--axis", type=int, default=5, help="Global axis 1..6 for native A move")
     p_sa.add_argument("--u16", type=int, default=32767, help="16-bit setpoint 0..65535 for native A move")
-    p_sa.add_argument("--duration", type=float, default=2.0, help="Seconds to keep a move's A frames alive")
+    p_sa.add_argument("--duration", type=seconds, default=2.0, help="Seconds to keep a move's A frames alive")
     p_sa.add_argument("--dry-run", action="store_true")
 
     p_sb = sub.add_parser("serial-b", help="Track B: Native ODrive 0.5.6 ASCII serial (115200 baud)")

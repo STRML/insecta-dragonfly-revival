@@ -9,7 +9,6 @@ import socket
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -22,6 +21,7 @@ import json, os
 CFG = json.load(open(os.environ["FAKE_CFG"]))
 FAIL_SAVE = os.environ.get("FAKE_FAIL_SAVE") == "1"
 STUCK = os.environ.get("FAKE_STUCK", "")
+MODE = os.environ.get("FAKE_MODE", "")
 NVM = {}
 CALLS = open(os.environ["FAKE_CALLS"], "a")
 
@@ -45,6 +45,14 @@ class Board(Node):
         NVM["data"] = dump(self)
     def reboot(self):
         print("reboot", file=CALLS, flush=True)
+        if MODE == "no_reboot":
+            NVM["data"] = dump(self)
+            return
+        if MODE == "no_nvm":
+            NVM["data"]["user_config_loaded"] = False
+        if MODE == "reverts":
+            NVM["data"]["axis1"]["controller"]["config"]["vel_limit"] = 1.0
+        NVM["data"]["system_stats"]["uptime"] = 900
 
 def find_any(serial_number=None, timeout=None):
     if serial_number is not None and "data" in NVM:
@@ -52,7 +60,7 @@ def find_any(serial_number=None, timeout=None):
     base = json.loads(json.dumps(CFG))
     base.update(serial_number=int(os.environ["FAKE_SERIAL"], 16), hw_version_major=3, hw_version_minor=6,
                 hw_version_variant=24, fw_version_major=0, fw_version_minor=4, fw_version_revision=8,
-                fw_version_unreleased=1, vbus_voltage=21.4, user_config_loaded=True)
+                fw_version_unreleased=1, vbus_voltage=21.4, user_config_loaded=True, system_stats={"uptime": 60000})
     for ax in ("axis0", "axis1"):
         base[ax].update(current_state=1, requested_state=1, error=0)
         base[ax]["motor"].update(error=0, is_calibrated=True)
@@ -111,6 +119,12 @@ class TestUdpRigTest(unittest.TestCase):
                 self.assertEqual(run_tool("udp_rig_test.py", "udp", action, "--duration", "0.1", *self.net).returncode, 2)
                 self.assertEqual(self.received(), [])
 
+    def test_bad_duration_sends_nothing(self) -> None:
+        for bad in ("nan", "-1", "0"):
+            with self.subTest(duration=bad):
+                res = run_tool("udp_rig_test.py", "udp", "center", "--at-center", f"--duration={bad}", *self.net)
+                self.assertEqual((res.returncode, self.received()), (2, []))
+
     def test_interrupt_parks_with_repeated_p2(self) -> None:
         proc = subprocess.Popen([sys.executable, "-B", str(TOOLS / "udp_rig_test.py"), "udp", "center", "--at-center",
                                  "--duration", "20", *self.net], stdout=subprocess.DEVNULL)
@@ -160,6 +174,22 @@ class TestTrackAConfigure(unittest.TestCase):
     def test_failed_save_is_an_error_and_does_not_reboot(self) -> None:
         res, calls = self.run_cfg("--config", str(self.cfg), "--save", FAKE_FAIL_SAVE="1")
         self.assertEqual((res.returncode, calls), (1, ["save"]), res.stdout)
+
+    def test_config_missing_after_reboot_is_an_error(self) -> None:
+        for mode, reason in (("no_reboot", "never rebooted"), ("no_nvm", "factory defaults"), ("reverts", "axis1.controller.config.vel_limit")):
+            with self.subTest(mode=mode):
+                res, _ = self.run_cfg("--config", str(self.cfg), "--save", FAKE_MODE=mode)
+                self.assertEqual(res.returncode, 1, res.stdout)
+                self.assertIn(reason, res.stdout)
+
+    def test_readback_is_strict_about_missing_fields_and_types(self) -> None:
+        code = ("from types import SimpleNamespace as N\nimport track_a_configure as t\n"
+                "print([len(t.find_mismatches(*c)) for c in ((N(), {'endpoint': None}), (N(v=True), {'v': 1.0}), "
+                "(N(v=True), {'v': 1}), (N(v=0.1000000015), {'v': 0.1}), (N(v=2), {'v': 2.0}))])")
+        res = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True,
+                             env={**os.environ, "PYTHONPATH": f"{self.tmp}:{TOOLS}", "FAKE_CFG": str(self.cfg),
+                                  "FAKE_CALLS": str(self.tmp / "calls")})
+        self.assertEqual(res.stdout.strip(), "[1, 1, 1, 0, 0]", res.stderr)
 
     def test_field_that_does_not_stick_blocks_save(self) -> None:
         res, calls = self.run_cfg("--config", str(self.cfg), "--save", FAKE_STUCK=".axis0.controller.config.vel_limit")

@@ -8,7 +8,6 @@ Run on macOS with the durable legacy Fibre v0.1 venv:
 import argparse
 import json
 import math
-import sys
 import time
 from pathlib import Path
 
@@ -34,18 +33,26 @@ IDLE_BOOT = {
 CLOSED_LOOP_BOOT = {**IDLE_BOOT, "startup_encoder_index_search": True, "startup_closed_loop_control": True}
 
 
+MISSING = object()
+
+
+def same_value(want, got) -> bool:
+    if isinstance(want, bool) or isinstance(got, bool) or not isinstance(want, (int, float)) or not isinstance(got, (int, float)):
+        return type(want) is type(got) and want == got
+    return math.isclose(got, want, rel_tol=1e-5, abs_tol=1e-9)  # The board stores float32
+
+
 def find_mismatches(obj, data: dict, prefix: str = "") -> list[str]:
-    """Fields whose value on the board differs from data (floats compared at float32 precision)."""
+    """Fields whose value on the board differs from data."""
     out: list[str] = []
     for k, want in data.items():
         path = f"{prefix}.{k}" if prefix else k
-        got = getattr(obj, k, None)
-        if isinstance(want, dict):
+        got = getattr(obj, k, MISSING)
+        if got is MISSING:
+            out.append(f"{path}: not on the board")
+        elif isinstance(want, dict):
             out += find_mismatches(got, want, path)
-        elif isinstance(want, float) and isinstance(got, (int, float)):
-            if not math.isclose(got, want, rel_tol=1e-5, abs_tol=1e-9):
-                out.append(f"{path}: want {want}, board has {got}")
-        elif got != want:
+        elif not same_value(want, got):
             out.append(f"{path}: want {want!r}, board has {got!r}")
     return out
 
@@ -186,6 +193,7 @@ def main() -> int:
             print("ERROR: config not confirmed in flash. Skipped the reboot, which would boot the old startup flags.")
             return 1
         time.sleep(2.5)
+        uptime_before = odrv.system_stats.uptime
         print("Calling reboot()...")
         try:
             odrv.reboot()
@@ -196,6 +204,12 @@ def main() -> int:
         odrv = odrive.find_any(serial_number=f"{expected:012X}", timeout=args.timeout)
         print("--- AFTER REBOOT ---")
         print_summary(odrv)
+        if odrv.system_stats.uptime >= uptime_before:
+            print("ERROR: the board never rebooted, so flash is unverified. Power-cycle it and check again.")
+            return 1
+        if not odrv.user_config_loaded:
+            print("ERROR: the board booted with factory defaults: no saved config was found in flash.")
+            return 1
         if report_mismatches(odrv, wanted):
             print("ERROR: flash does not hold the requested config after reboot.")
             return 1
