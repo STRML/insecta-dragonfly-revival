@@ -7,7 +7,7 @@ Run on macOS with the durable legacy Fibre v0.1 venv:
 
 import argparse
 import json
-import math
+import struct
 import time
 from pathlib import Path
 
@@ -36,10 +36,14 @@ CLOSED_LOOP_BOOT = {**IDLE_BOOT, "startup_encoder_index_search": True, "startup_
 MISSING = object()
 
 
+def float32(val: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", val))[0]
+
+
 def same_value(want, got) -> bool:
-    if isinstance(want, bool) or isinstance(got, bool) or not isinstance(want, (int, float)) or not isinstance(got, (int, float)):
-        return type(want) is type(got) and want == got
-    return math.isclose(got, want, rel_tol=1e-5, abs_tol=1e-9)  # The board stores float32
+    if type(got) is float and type(want) in (int, float):
+        return float32(want) == float32(got)  # The board stores float32
+    return want == got and isinstance(want, bool) == isinstance(got, bool)
 
 
 def find_mismatches(obj, data: dict, prefix: str = "") -> list[str]:

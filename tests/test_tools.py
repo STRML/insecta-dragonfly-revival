@@ -185,11 +185,11 @@ class TestTrackAConfigure(unittest.TestCase):
     def test_readback_is_strict_about_missing_fields_and_types(self) -> None:
         code = ("from types import SimpleNamespace as N\nimport track_a_configure as t\n"
                 "print([len(t.find_mismatches(*c)) for c in ((N(), {'endpoint': None}), (N(v=True), {'v': 1.0}), "
-                "(N(v=True), {'v': 1}), (N(v=0.1000000015), {'v': 0.1}), (N(v=2), {'v': 2.0}))])")
+                "(N(v=True), {'v': 1}), (N(v=0.1000000015), {'v': 0.1}), (N(v=2), {'v': 2.0}), (N(v=140000.0), {'v': 139999.0}), (N(v=140000), {'v': 139999}))])")
         res = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True,
                              env={**os.environ, "PYTHONPATH": f"{self.tmp}:{TOOLS}", "FAKE_CFG": str(self.cfg),
                                   "FAKE_CALLS": str(self.tmp / "calls")})
-        self.assertEqual(res.stdout.strip(), "[1, 1, 1, 0, 0]", res.stderr)
+        self.assertEqual(res.stdout.strip(), "[1, 1, 1, 0, 0, 1, 1]", res.stderr)
 
     def test_field_that_does_not_stick_blocks_save(self) -> None:
         res, calls = self.run_cfg("--config", str(self.cfg), "--save", FAKE_STUCK=".axis0.controller.config.vel_limit")
