@@ -487,7 +487,7 @@ class RigController:
 
     @contextmanager
     def _command(self, action_name: str) -> Iterator[int]:
-        """Run one command alone. Yields the _stop_seq to pass to _refuse_after_estop before each state change."""
+        """Run one command alone. Yields the _stop_seq to pass to _refuse_if_stopped before each state change."""
         with self.lock:
             seq = self._stop_seq
             if self._estops_running:
@@ -499,14 +499,16 @@ class RigController:
     def _between_frames(self, action_name: str, seq: int) -> Iterator[None]:
         """Let the A frame in flight finish and hold off the next one. Gives up at once if an E-STOP comes first."""
         while not self._a_tx_lock.acquire(timeout=0.01):
-            self._refuse_after_estop(action_name, seq)
+            self._refuse_if_stopped(action_name, seq)
         try:
             yield
         finally:
             self._a_tx_lock.release()
 
-    def _refuse_after_estop(self, action_name: str, seq: int) -> None:
+    def _refuse_if_stopped(self, action_name: str, seq: int) -> None:
         with self.lock:
+            if self._stop_event.is_set():
+                raise PermissionError(f"Blocked '{action_name}': the server is shutting down.")
             if self._stop_seq != seq:
                 raise PermissionError(f"Blocked '{action_name}': E-STOP came first. Try again.")
 
@@ -719,7 +721,7 @@ class RigController:
                         new_udp_port: int, new_udp_bind: str, new_cdc_port: str) -> None:
         # 3. If currently live on hardware, disarm and park over the old transport first
         with self.lock:
-            self._refuse_after_estop("Transport switch", stop_seq)
+            self._refuse_if_stopped("Transport switch", stop_seq)
             was_live_hw = self.transport != "sim" and self.power_state in ("LIFTING", "LIFTED", "PAUSED")
             if was_live_hw:
                 self._tx_epoch += 1
@@ -735,7 +737,7 @@ class RigController:
             self.log_wire("SYS" if sent >= 2 else "ERR", f"Auto-park before switching transport ({sent}/3 sent)")
             if sent < 2:
                 with self.lock:
-                    self._refuse_after_estop("Transport switch", stop_seq)
+                    self._refuse_if_stopped("Transport switch", stop_seq)
                     self.power_state = "ESTOPPED"
                 raise RuntimeError(
                     "AUTO-PARK TX FAILED, so the switch was cancelled and the rig may still be moving. Hit E-STOP or the "
@@ -746,7 +748,7 @@ class RigController:
         old_sock: socket.socket | None = None
         new_fd: int | None = None
         with self.lock:
-            self._refuse_after_estop("Transport switch", stop_seq)  # The E-STOP still needs the old link
+            self._refuse_if_stopped("Transport switch", stop_seq)  # The E-STOP still needs the old link
             try:
                 with self._io_lock:
                     self._tx_epoch += 1  # Under _io_lock, so a frame queued for the old link cannot go out on the new one
@@ -839,7 +841,7 @@ class RigController:
         need_stop = False
         with self.lock:
             if stop_seq is not None:
-                self._refuse_after_estop("Arm / Bench Mode", stop_seq)
+                self._refuse_if_stopped("Arm / Bench Mode", stop_seq)
             if armed is True:
                 if self.transport == "sim":
                     raise ValueError("Switch transport to UDP or USB CDC before arming hardware")
@@ -1269,7 +1271,7 @@ class RigController:
         if action == "park":
             # A failed park has to restore exactly what was sent
             with self._between_frames("P2 Park", stop_seq), self.lock:
-                self._refuse_after_estop("P2 Park", stop_seq)
+                self._refuse_if_stopped("P2 Park", stop_seq)
                 self._tx_epoch += 1
                 prev_state = self.power_state
                 prev_lift_ready, prev_down_at = self.lift_ready_at, self.rig_down_at
@@ -1310,7 +1312,7 @@ class RigController:
 
         if action == "pause":
             with self.lock:
-                self._refuse_after_estop("P1 Freeze", stop_seq)
+                self._refuse_if_stopped("P1 Freeze", stop_seq)
                 if self.power_state in ("LIFTING", "PARKING"):
                     raise ValueError(f"Cannot Freeze while {self.power_state}; click P2 Park or E-STOP instead.")
                 self._tx_epoch += 1
@@ -1332,7 +1334,7 @@ class RigController:
 
         if action == "lift":
             with self.lock:
-                self._refuse_after_estop("P3 Lift", stop_seq)
+                self._refuse_if_stopped("P3 Lift", stop_seq)
                 self.require_motion_armed("P3 Lift")
                 if self.cal_status["running"]:
                     raise PermissionError("Blocked P3 Lift: 36A Fibre calibration is currently running!")
@@ -1385,7 +1387,7 @@ class RigController:
 
         if action == "resume":
             with self.lock:
-                self._refuse_after_estop("P0 Resume", stop_seq)
+                self._refuse_if_stopped("P0 Resume", stop_seq)
                 self.require_motion_armed("P0 Resume")
                 if self.power_state != "PAUSED":
                     raise ValueError("Can only resume from PAUSED state; use P3 Lift from PARKED or ESTOPPED")
@@ -1943,7 +1945,7 @@ class RigController:
             self.stop_spin_monitor()
             # Release CDC handle cleanly WITHOUT clearing or re-enabling detached_bench_mode across an E-STOP!
             with self._command_lock, self.lock:
-                self._refuse_after_estop("Calibration", stop_seq)  # The E-STOP still needs the CDC handle
+                self._refuse_if_stopped("Calibration", stop_seq)  # The E-STOP still needs the CDC handle
                 if self.transport == "cdc":
                     with self._io_lock:
                         if self.cdc_fd is not None:
@@ -2049,7 +2051,7 @@ except Exception:
             env["DYLD_LIBRARY_PATH"] = "/opt/homebrew/lib"
             # Re-verify interlocks & generation right before Popen so an E-STOP during setup cannot be bypassed!
             with self.lock:
-                self._refuse_after_estop("Calibration", stop_seq)
+                self._refuse_if_stopped("Calibration", stop_seq)
                 with self._proc_lock:
                     if not self.detached_bench_mode or self.rig_raised() or self.power_state in ("LIFTING", "LIFTED", "PAUSED") or self._cal_gen != start_gen:
                         raise PermissionError("Calibration aborted before launch (E-STOP or bench mode cleared)")
@@ -2102,12 +2104,12 @@ except Exception:
 
     def shutdown(self) -> None:
         with self.lock:
+            self._stop_event.set()  # Refuses every queued command except Disarm and E-STOP
             self._tx_epoch += 1
             self.armed = False
             self.wave["mode"] = "off"
             self.streaming = False
             self.proxy_forward = False
-        self._stop_event.set()
         if self._worker.is_alive():
             self._worker.join(timeout=1.0)
         self.stop_proxy()

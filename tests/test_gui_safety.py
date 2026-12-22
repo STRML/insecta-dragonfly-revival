@@ -2177,6 +2177,29 @@ class TestRigHeightAndLatchRecovery(unittest.TestCase):
             self.assertEqual(stop()[0], 200)
         self.assertTrue(self.h.udp.wait_for(lambda p: sum(b.strip() == b"P2" for _, b in p) == frames))
 
+    def test_commands_queued_behind_shutdown_are_refused(self) -> None:
+        self.lift()
+        self.assertEqual(self.power("pause")[0], 200)
+        self.h.udp.clear()
+        with self.hook_send("P2", self.arm_request, lambda: self.power("resume")) as results:
+            self.h.rig.shutdown()
+        self.assertEqual([st for st, _ in results], [403, 403])
+        time.sleep(0.05)
+        self.assertEqual([ln.strip() for _, ln in self.h.udp.lines()], ["P2"] * 3)
+        self.assertFalse(self.h.rig.armed)
+
+    def test_calibration_queued_ahead_of_shutdown_never_launches(self) -> None:
+        self.assertEqual(self.h.configure_cdc()[0], 200)
+        self.arm()
+        self.assertEqual(self.h.post("/api/safety", {"detached_bench_mode": True})[0], 200)
+        body = {"board": "56", "axis": "axis1", "confirmed_safe": True}
+        with tempfile.NamedTemporaryFile() as fake_py, mock.patch.object(server, "LEGACY_PY", Path(fake_py.name)), \
+                mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError("calibration launched")) as popen:
+            results = self.queue_behind_a_running_command(
+                lambda: self.h.post("/api/calibration/run", body), self.h.rig.shutdown)
+        self.assertEqual(results[0][0], 403)
+        popen.assert_not_called()
+
     def test_shutdown_does_not_park_after_an_estop(self) -> None:
         self.lift("cdc")
         self.h.cdc.clear()
