@@ -11,7 +11,7 @@ Keep every layer of this public restoration repo aligned with verified bench evi
 
 1. Inventory what changed since the last sync (`git log -n 10 --stat` + session measurements/photos).
 2. Walk the 5 layers below in order using the complete file map in [REFERENCE.md](REFERENCE.md).
-3. Run every gate in [REFERENCE.md](REFERENCE.md) (stale-assumption grep, PII/EXIF check, link check, syntax/dry-runs, and full `tests/test_gui_safety.py`) before committing.
+3. Run every gate in [REFERENCE.md](REFERENCE.md) (stale-assumption grep, PII/EXIF check, link check, syntax/dry-runs, and full `tests/test_gui_safety.py` and `tests/test_tools.py`) before committing.
 
 ## Workflow
 
@@ -47,4 +47,4 @@ Update `tests/test_gui_safety.py` so wire parsers, mock receivers, unit tests, a
 - **Voice (`my-voice`):** Public narrative (`README.md`, `TIMELINE.md`, `DEVICE_LOG.md`, `TODO.md`, `.agents/`) must read in Sam's voice - verdict first, measured numbers, plain ` - ` hyphens (zero em dashes), zero AI-tell filler or sign-offs.
 - **Public privacy / PII / EXIF:** Zero absolute home paths, personal emails/phones, or unstripped EXIF/GPS photos (convert new public photos with `magick <src> -auto-orient -resize 1600x1600\> -strip -quality 84 photos/<dst>.jpg`).
 - **Archive immutability:** Never modify read-only archival evidence under `odrive/`, `DragonFly_Info base/`, or `reference/`.
-- **Verification:** Run every command in [REFERENCE.md](REFERENCE.md) (stale-pattern grep, PII/EXIF check, em-dash check, markdown link check, full AST + JS syntax checks, profile check, CLI dry-runs, and full `tests/test_gui_safety.py`).
+- **Verification:** Run every command in [REFERENCE.md](REFERENCE.md) (stale-pattern grep, PII/EXIF check, em-dash check, markdown link check, full AST + JS syntax checks, profile check, CLI dry-runs, and full `tests/test_gui_safety.py` and `tests/test_tools.py`).

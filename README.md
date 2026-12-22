@@ -125,7 +125,7 @@ Full bench-by-bench record in **[DEVICE_LOG.md](DEVICE_LOG.md)**.
 | [TIMELINE.md](TIMELINE.md) | Chronological story of the build, failures, dead ends, and reverse engineering (2019-2026) |
 | [DEVICE_LOG.md](DEVICE_LOG.md) | Timestamped log of every live read, DFU flash, config write, and verification on the rig |
 | [gui/](gui/) | **Dragonfly Mission Control** local web GUI (`python3 gui/server.py`) - 3D hexapod visualizer, all Insecta `0.4.8-dev` controls (`P0`-`P3`, `A`, `G`, `T 48`/`T 100`, `E2`, `C 8`, `x`), Axis 6 hand-spin encoder monitor + calibration wizard, and FlyPT Mover UDP safety proxy |
-| [tests/](tests/) | Zero-dependency stateful safety fuzzer and mock UDP/PTY CDC hardware regression suite and CLI tool tests (`python3 -m unittest tests/test_gui_safety.py tests/test_tools.py`) |
+| [tests/](tests/) | Zero-dependency stateful safety fuzzer, mock UDP/PTY CDC hardware regression suite, and CLI tool tests (`python3 -m unittest tests/test_gui_safety.py tests/test_tools.py`) |
 | [kb/index.md](kb/index.md) | Structured technical knowledge base (hardware, [E-stop design](kb/hardware/e-stop-design.md), [Insecta vs stock 0.4.8 firmware diff](kb/firmware/insecta-vs-stock-odrive-0.4.8.md), protocols, calibration) |
 | [plans/README.md](plans/README.md) | Phased revival plans, safety gates, and bench checklists |
 | [tools/](tools/) | Python scripts for patching, auditing dumps, cross-compiling `0.5.6` `v3.6-24V`, probing live ODrives, and UDP/serial testing |
