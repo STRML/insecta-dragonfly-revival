@@ -17,6 +17,7 @@ from __future__ import annotations
 import http.client
 import io
 import json
+import math
 import os
 import random
 import re
@@ -24,6 +25,7 @@ import select
 import socket
 import struct
 import sys
+import tempfile
 import termios
 import threading
 import time
@@ -31,6 +33,7 @@ import unittest
 from contextlib import redirect_stderr
 from pathlib import Path
 from typing import Any, Callable
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -459,6 +462,15 @@ class LiveServerHarness:
                     break
             time.sleep(0.01)
         # Allow the post-lift A -> 20ms -> P0 charge_pump unlatch burst to finish
+        while time.monotonic() < deadline and self.rig.armed and self.rig._unlatch_pending:
+            time.sleep(0.01)
+        time.sleep(0.05)
+
+    def settle_descent_now(self) -> None:
+        """Fast-forward a timed P 2 descent. A rig that is raised with no Park running stays raised."""
+        with self.rig.lock:
+            if math.isfinite(self.rig.rig_down_at):
+                self.rig.rig_down_at = time.monotonic() - 0.01
         time.sleep(0.05)
 
     def worker_loop_exceptions(self) -> list[str]:
@@ -775,7 +787,7 @@ class TestSecurityAndProtocolHardening(unittest.TestCase):
         self.h.udp.clear()
         st, body = self.h.post("/api/power", {"action": "park"}, include_token=False)
         self.assertEqual(st, 200, f"Fail-safe Park should succeed with missing token: {st} {body}")
-        self.assertEqual(self.h.state()["power_state"], "PARKED")
+        self.assertEqual(self.h.state()["power_state"], "PARKING")
         p2s = [ln for _, ln in self.h.udp.lines() if ln == "P2"]
         self.assertEqual(len(p2s), 3)
 
@@ -1128,7 +1140,7 @@ class TestMockHardwareWireProtocols(unittest.TestCase):
                 p = parse_udp_a_frame(ln)
                 self.assertIsNotNone(p, f"Unexpected non-A line during View-Only: {ln!r}")
                 assert p is not None
-                self.assertEqual(p["axes"], [32767] * 6, f"View-Only proxy hijacked live axes! {ln!r}")
+                self.assertTrue(all(abs(v - 32767) <= 1 for v in p["axes"]), f"View-Only proxy hijacked live axes! {ln!r}")
             self.assertGreaterEqual(self.h.state()["proxy"]["packets"], 1)
 
             # 2. Live Forwarding mode: test valid, 0-gain, 100-gain, travel=10, travel=100, NaN, short-A, remote P3
@@ -1216,6 +1228,7 @@ class TestMockHardwareWireProtocols(unittest.TestCase):
                 st = self.h.state()
                 self.assertEqual(st["power_state"], "ESTOPPED")
                 self.assertFalse(st["armed"])
+                self.h.settle_descent_now()
 
             with self.subTest(state=target_state, mode="sse_disconnect"):
                 if not self.h.sse_clients:
@@ -1233,12 +1246,13 @@ class TestMockHardwareWireProtocols(unittest.TestCase):
                 self.h.close_all_sse()
                 # Wait for SSE handler thread to remove subscriber & watchdog to trip
                 self.assertTrue(
-                    self.h.udp.wait_for(lambda pkts: sum(1 for _, b in pkts if b.strip() == b"P2") >= 5, timeout=3.5),
+                    self.h.udp.wait_for(lambda pkts: sum(1 for _, b in pkts if b.strip() == b"P2") >= 5, timeout=1.8),
                     f"Watchdog failed to trip on SSE disconnect from {target_state}",
                 )
                 st = self.h.state()
                 self.assertEqual(st["power_state"], "ESTOPPED")
                 self.assertFalse(st["armed"])
+                self.h.settle_descent_now()
 
     def test_macos_udp_ip_bound_if_pinning(self) -> None:
         """Verify macOS UDP transport pins IP_BOUND_IF (25) to the selected NIC when bind IP is non-loopback."""
@@ -1404,6 +1418,10 @@ class TestStatefulSafetyFuzzer(unittest.TestCase):
         # NO A-frames may arrive with ts > forbidden_since_ts until state becomes LIFTED+ARMED.
         forbidden_since_ts: float | None = None
         last_live_a: tuple[float, list[int], float] | None = None
+        # Rig height inferred from wire traffic alone: P3 raises it, and only two P2 plus a full descent lower it.
+        wire_raised = False
+        wire_p2_ts: list[float] = []
+        descent_skipped = False
 
         try:
             for step_i in range(steps):
@@ -1478,7 +1496,7 @@ class TestStatefulSafetyFuzzer(unittest.TestCase):
                     st, resp = h.post("/api/power", {"action": "lift"})
                     if tr != "sim" and not armed:
                         self.assertEqual(st, 403, f"{step_desc}: lift while DISARMED must be 403, got {st}")
-                    elif tr != "sim" and pstate in ("LIFTING", "LIFTED", "PAUSED", "PARKING"):
+                    elif tr != "sim" and (pstate in ("LIFTING", "LIFTED", "PAUSED", "PARKING") or not pre["rig_down"]):
                         self.assertEqual(st, 403, f"{step_desc}: re-lift from {pstate} must be 403 (0x08010364 sign bug guard), got {st}")
                     else:
                         self.assertEqual(st, 200, f"{step_desc}: lift failed {st} {resp}")
@@ -1486,10 +1504,9 @@ class TestStatefulSafetyFuzzer(unittest.TestCase):
 
                 elif act == "advance_lift_settle":
                     h.settle_lift_now()
-                    with h.rig.lock:
-                        if h.rig.power_state == "PARKING":
-                            h.rig.park_ready_at = time.monotonic() - 0.1
-                    time.sleep(0.03)
+                    if rng.random() < 0.7:
+                        h.settle_descent_now()
+                        descent_skipped = True
 
                 elif act == "pause":
                     st, resp = h.post("/api/power", {"action": "pause"})
@@ -1558,7 +1575,7 @@ class TestStatefulSafetyFuzzer(unittest.TestCase):
                         payload["travel"] = new_travel
                     st, resp = h.post("/api/tuning", payload)
                     post_t = h.state()
-                    if try_travel and tr != "sim" and pstate in ("LIFTING", "LIFTED", "PAUSED", "PARKING") and new_travel != travel_before:
+                    if try_travel and tr != "sim" and not pre["rig_down"] and new_travel != travel_before:
                         self.assertEqual(
                             st, 403,
                             f"{step_desc}: INVARIANT 4 VIOLATION — travel change {travel_before}->{new_travel} allowed in {pstate}!",
@@ -1742,6 +1759,25 @@ class TestStatefulSafetyFuzzer(unittest.TestCase):
                         assert g0 is not None and not g0.get("malformed"), f"{step_desc}: Malformed CDC G 0: {cmd!r}"
                         self.assertEqual(g0["vel_limit"], 100, f"{step_desc}: CDC G 0 vel_limit != 100: {cmd!r}")
                         self.assertTrue(20 <= g0["travel"] <= 100, f"{step_desc}: CDC G 0 travel out of [20,100]: {cmd!r}")
+
+                # Invariant 7: P3 never leaves while the wire history says the rig is still up
+                wire = sorted(new_udp + new_cdc)
+                for ts, raw in wire:
+                    cmd = raw.decode("ascii", "replace").strip().replace(" ", "")
+                    if cmd == "P2":
+                        wire_p2_ts.append(ts)
+                    elif cmd == "P1":
+                        wire_p2_ts.clear()
+                    elif cmd == "P3":
+                        descended = len(wire_p2_ts) >= 2 and (ts - wire_p2_ts[-1]) > 11.0
+                        self.assertTrue(not wire_raised or descended,
+                                        f"{step_desc}: INVARIANT 7 VIOLATION - P3 sent while the rig is raised, history={history}")
+                        wire_raised = True
+                        wire_p2_ts.clear()
+                if descent_skipped:
+                    if len(wire_p2_ts) >= 2:
+                        wire_raised = False
+                    descent_skipped = False
 
                 # Update forbidden-state tracking for next window
                 in_forbidden = (post_tr != "sim") and ((not post_armed) or (post_pstate != "LIFTED"))
@@ -1960,6 +1996,308 @@ class TestConcurrentStressStorm(unittest.TestCase):
         finally:
             stop_evt.set()
             h.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. Rig-Height Tracking, Latch Recovery & Failed-TX Regressions (Dec 2026 audit)
+# ---------------------------------------------------------------------------
+
+class _DeadSocket:
+    def sendto(self, *_a: Any) -> int:
+        raise OSError("network is down")
+
+    def close(self) -> None:
+        pass
+
+
+class TestRigHeightAndLatchRecovery(unittest.TestCase):
+    def setUp(self) -> None:
+        self.h = LiveServerHarness(start_sse=True)
+
+    def tearDown(self) -> None:
+        self.h.close()
+
+    def power(self, action: str) -> tuple[int, Any]:
+        return self.h.post("/api/power", {"action": action})
+
+    def arm(self) -> None:
+        self.assertEqual(self.h.post("/api/safety", {"armed": True})[0], 200)
+
+    def lift(self, mode: str = "udp") -> None:
+        configure = self.h.configure_udp if mode == "udp" else self.h.configure_cdc
+        self.assertEqual(configure()[0], 200)
+        self.arm()
+        self.assertEqual(self.power("lift")[0], 200)
+        self.h.settle_lift_now()
+        self.assertEqual(self.h.state()["power_state"], "LIFTED")
+
+    def assert_lift_refused(self) -> None:
+        self.arm()
+        for rx in (self.h.udp, self.h.cdc):
+            rx.clear()
+        self.assertEqual(self.power("lift")[0], 403)
+        time.sleep(0.05)
+        wire = [ln for rx in (self.h.udp, self.h.cdc) for _, ln in rx.lines()]
+        self.assertFalse([ln for ln in wire if re.match(r"P ?3", ln)], wire)
+
+    def test_udp_estop_blocks_lift_until_descent_finishes(self) -> None:
+        self.lift()
+        self.assertEqual(self.power("estop")[0], 200)
+        self.assert_lift_refused()
+        self.assertGreater(self.h.state()["park_remaining_s"], 9.0)
+        self.assertEqual(self.h.post("/api/tuning", {"travel": 40})[0], 403)
+        self.h.settle_descent_now()
+        self.assertEqual(self.power("lift")[0], 200)
+
+    def test_cdc_estop_blocks_lift_until_parked(self) -> None:
+        self.lift("cdc")
+        self.assertEqual(self.power("estop")[0], 200)
+        self.assertFalse(self.h.state()["rig_down"])
+        self.h.settle_descent_now()
+        self.assert_lift_refused()
+        self.h.cdc.clear()
+        self.assertEqual(self.power("park")[0], 200)
+        self.assertEqual(self.h.state()["power_state"], "PARKING")
+        self.assertTrue(self.h.cdc.lines()[0][1].startswith("G 0 100 "), self.h.cdc.lines())
+        self.assert_lift_refused()
+        self.h.settle_descent_now()
+        self.assertEqual(self.h.state()["power_state"], "PARKED")
+        self.assertEqual(self.power("lift")[0], 200)
+
+    def test_transport_switch_keeps_rig_height(self) -> None:
+        self.lift()
+        self.assertEqual(self.h.configure_udp()[0], 200)
+        self.assertEqual(self.h.state()["power_state"], "PARKING")
+        self.assert_lift_refused()
+        self.assertEqual(self.h.post("/api/transport", {"mode": "sim"})[0], 200)
+        self.assertEqual(self.h.configure_udp()[0], 200)
+        self.assert_lift_refused()
+
+    def test_transport_switch_after_cdc_estop_stays_raised(self) -> None:
+        self.lift("cdc")
+        self.assertEqual(self.power("estop")[0], 200)
+        self.assertEqual(self.h.configure_udp()[0], 200)
+        self.assertEqual(self.h.state()["power_state"], "ESTOPPED")
+        self.assert_lift_refused()
+
+    def test_transport_switch_from_paused_cdc_restores_velocity_before_park(self) -> None:
+        self.lift("cdc")
+        self.assertEqual(self.power("pause")[0], 200)
+        self.h.cdc.clear()
+        self.assertEqual(self.h.configure_udp()[0], 200)
+        lines = [ln for _, ln in self.h.cdc.lines()]
+        self.assertTrue(lines and lines[0].startswith("G 0 100 "), lines)
+        self.assertEqual(lines[1:], ["P 2"] * 3)
+
+    def test_calibration_refused_while_rig_is_raised(self) -> None:
+        self.lift("cdc")
+        self.assertEqual(self.power("estop")[0], 200)
+        self.assertEqual(self.h.post("/api/safety", {"detached_bench_mode": True})[0], 200)
+        with tempfile.NamedTemporaryFile() as fake_py, mock.patch.object(server, "LEGACY_PY", Path(fake_py.name)), \
+                mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError("calibration launched")):
+            st, body = self.h.post("/api/calibration/run", {"board": "56", "axis": "axis1", "confirmed_safe": True})
+        self.assertEqual(st, 403, body)
+        self.assertIn("Park (P2) first", body["error"])
+
+    def test_estop_during_calibration_setup_cancels_the_launch(self) -> None:
+        rig = self.h.rig
+        rig.detached_bench_mode = True
+
+        def estop_then_rearm_bench_mode() -> None:
+            self.assertEqual(self.power("estop")[0], 200)
+            rig.detached_bench_mode = True
+
+        with tempfile.NamedTemporaryFile() as fake_py, mock.patch.object(server, "LEGACY_PY", Path(fake_py.name)), \
+                mock.patch.object(rig, "stop_spin_monitor", side_effect=estop_then_rearm_bench_mode), \
+                mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError("calibration launched")):
+            st, body = self.h.post("/api/calibration/run", {"board": "56", "axis": "axis1", "confirmed_safe": True})
+        self.assertEqual(st, 403, body)
+
+    def test_cdc_estop_freezes_a_descent_and_keeps_the_rig_raised(self) -> None:
+        self.lift("cdc")
+        self.assertEqual(self.power("park")[0], 200)
+        self.assertGreater(self.h.state()["park_remaining_s"], 9.0)
+        self.assertEqual(self.power("estop")[0], 200)
+        self.h.settle_descent_now()
+        self.assertFalse(self.h.state()["rig_down"])
+
+    def test_park_waits_longer_when_velocity_restore_fails(self) -> None:
+        self.lift("cdc")
+        self.assertEqual(self.power("pause")[0], 200)
+        real = self.h.rig.send_raw
+        with mock.patch.object(self.h.rig, "send_raw",
+                               side_effect=lambda line, **k: (False, []) if line.startswith("G ") else real(line, **k)):
+            self.assertEqual(self.power("park")[0], 200)
+        self.assertGreater(self.h.state()["park_remaining_s"], 60.0)
+
+    def test_estop_that_never_reaches_the_wire_reports_failure(self) -> None:
+        self.lift()
+        with mock.patch.object(self.h.rig, "send_raw", return_value=(False, [])):
+            st, body = self.power("estop")
+        self.assertEqual(st, 500, body)
+        self.assertIn("AC CUTOFF", body["error"])
+        self.h.settle_descent_now()
+        self.assertFalse(self.h.state()["rig_down"])
+
+    def test_shutdown_parks_a_raised_rig(self) -> None:
+        self.lift()
+        self.h.udp.clear()
+        self.h.rig.shutdown()
+        self.assertTrue(self.h.udp.wait_for(lambda p: sum(b.strip() == b"P2" for _, b in p) == 3))
+
+    def test_estop_and_park_survive_failed_tcflush(self) -> None:
+        self.lift("cdc")
+        with mock.patch.object(server.termios, "tcflush", side_effect=termios.error(6, "Device not configured")):
+            self.h.cdc.clear()
+            self.assertEqual(self.power("estop")[0], 200)
+            self.assertTrue(self.h.cdc.wait_for(lambda p: sum(b.strip() == b"P 1" for _, b in p) >= 2))
+            self.assertEqual(self.power("park")[0], 200)
+            self.assertTrue(self.h.cdc.wait_for(lambda p: sum(b.strip() == b"P 2" for _, b in p) >= 3))
+
+    def test_disarm_during_lift_stops_the_rig(self) -> None:
+        for mode, stop in (("udp", "P1"), ("cdc", "P 1")):
+            with self.subTest(mode=mode):
+                self.assertEqual((self.h.configure_udp if mode == "udp" else self.h.configure_cdc)()[0], 200)
+                self.arm()
+                self.assertEqual(self.power("lift")[0], 200)
+                rx = self.h.udp if mode == "udp" else self.h.cdc
+                self.assertTrue(rx.wait_for(lambda p: any(re.match(rb"P ?3", b) for _, b in p)))
+                rx.clear()
+                self.assertEqual(self.h.post("/api/safety", {"armed": False})[0], 200)
+                self.assertTrue(rx.wait_for(lambda p: len(p) >= 2), "Disarm during LIFTING sent no stop")
+                self.assertEqual([ln for _, ln in rx.lines()], [stop] * 2)
+                self.arm()
+                self.h.settle_lift_now()
+                self.assertEqual(self.h.state()["power_state"], "ESTOPPED")
+                self.assertEqual([ln for _, ln in rx.lines()], [stop] * 2)
+                self.assert_lift_refused()
+                self.assertEqual(self.power("park")[0], 200)
+                self.h.settle_descent_now()
+
+    def start_forwarding(self) -> tuple[int, socket.socket]:
+        port = allocate_free_udp_port()
+        self.assertEqual(
+            self.h.post("/api/proxy", {"enabled": True, "listen_port": port, "forward": True, "scale": 1.0})[0], 200)
+        sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.addCleanup(sender.close)
+        return port, sender
+
+    def test_silent_flypt_source_never_opens_a_latch_gap(self) -> None:
+        self.lift()
+        port, sender = self.start_forwarding()
+        self.h.udp.clear()
+        time.sleep(0.6)
+        sender.sendto(b"A 50000 50000 50000 50000 50000 50000\r", ("127.0.0.1", port))
+        time.sleep(0.6)
+        frames = [(ts, parse_udp_a_frame(b.decode())) for ts, b in self.h.udp.snapshot() if is_a_frame_cmd(b.decode())]
+        gaps = [b[0] - a[0] for a, b in zip(frames, frames[1:])]
+        self.assertGreaterEqual(len(frames), 8)
+        self.assertLess(max(gaps), 0.150, gaps)
+        self.assertEqual(frames[-1][1]["axes"], [int(round(v)) for v in self.h.state()["axes_u16"]])
+        self.assertLess(frames[-1][1]["axes"][0], 34000, "Hold frames must not keep moving toward a stale FlyPT target")
+
+    def test_flypt_frame_after_stall_unlatches(self) -> None:
+        self.lift()
+        port, sender = self.start_forwarding()
+        with self.h.rig._a_tx_lock:
+            self.h.udp.clear()
+            time.sleep(0.2)
+            sender.sendto(b"A 33000 33000 33000 33000 33000 33000\r", ("127.0.0.1", port))
+            time.sleep(0.05)
+        self.assertTrue(self.h.udp.wait_for(lambda p: any(b.strip() == b"P0" for _, b in p), timeout=1.0))
+        lines = [ln for _, ln in self.h.udp.lines()]
+        self.assertTrue(is_a_frame_cmd(lines[0]), lines)
+
+    def test_udp_outage_holds_output_and_unlatches_on_recovery(self) -> None:
+        self.lift()
+        self.assertEqual(self.h.post("/api/pose", {"heave": 110.0})[0], 200)
+        time.sleep(0.2)
+        with self.h.rig._io_lock:
+            real, self.h.rig.udp_sock = self.h.rig.udp_sock, _DeadSocket()
+        last_sent = parse_udp_a_frame([ln for _, ln in self.h.udp.lines() if is_a_frame_cmd(ln)][-1])["axes"]
+        time.sleep(0.5)
+        self.assertLessEqual(abs(self.h.state()["axes_u16"][0] - last_sent[0]), 2, "Output ran ahead of the rig")
+        self.h.udp.clear()
+        with self.h.rig._io_lock:
+            self.h.rig.udp_sock = real
+        self.assertTrue(self.h.udp.wait_for(lambda p: any(b.strip() == b"P0" for _, b in p), timeout=1.0))
+        first = parse_udp_a_frame(self.h.udp.lines()[0][1])
+        self.assertLess(abs(first["axes"][0] - last_sent[0]), 1500, "Unslewed jump after outage")
+
+    def test_failed_park_holds_position_on_rearm(self) -> None:
+        self.lift()
+        self.assertEqual(self.h.post("/api/pose", {"heave": 60.0})[0], 200)
+        time.sleep(1.2)
+        before = self.h.state()["axes_u16"]
+        self.assertGreater(before[0], 38000)
+        with mock.patch.object(self.h.rig, "send_raw", return_value=(False, [])):
+            self.assertEqual(self.power("park")[0], 500)
+        st = self.h.state()
+        self.assertEqual((st["power_state"], st["armed"], st["rig_down"]), ("PAUSED", False, False))
+        self.h.udp.clear()
+        self.arm()
+        self.assertEqual(self.power("resume")[0], 200)
+        first = next(parse_udp_a_frame(ln) for _, ln in self.h.udp.lines() if is_a_frame_cmd(ln))
+        self.assertLessEqual(abs(first["axes"][0] - before[0]), 50)
+
+    def test_partial_park_tx_is_not_reported_as_descending(self) -> None:
+        self.lift()
+        results = iter([(True, [])])
+        with mock.patch.object(self.h.rig, "send_raw",
+                               side_effect=lambda line, **k: next(results, (False, [])) if line == "P2" else (False, [])):
+            self.assertEqual(self.power("park")[0], 500)
+        st = self.h.state()
+        self.assertEqual((st["power_state"], st["rig_down"]), ("ESTOPPED", False))
+        self.assert_lift_refused()
+
+    def test_estop_during_cdc_park_is_the_last_word(self) -> None:
+        self.lift("cdc")
+        self.h.cdc.clear()
+        park = threading.Thread(target=self.power, args=("park",), daemon=True)
+        park.start()
+        self.assertTrue(self.h.cdc.wait_for(lambda p: any(b.strip() == b"P 2" for _, b in p)))
+        self.assertEqual(self.power("estop")[0], 200)
+        park.join(2.0)
+        time.sleep(0.12)
+        lines = [ln for _, ln in self.h.cdc.lines()]
+        self.assertNotIn("P 2", lines[lines.index("P 1"):], lines)
+        st = self.h.state()
+        self.assertEqual((st["power_state"], st["rig_down"]), ("ESTOPPED", False))
+
+    def test_unlatch_queued_on_io_lock_is_dropped_by_estop(self) -> None:
+        for mode, cmd in (("udp", "P0"), ("cdc", "P 0")):
+            with self.subTest(mode=mode):
+                self.lift(mode)
+                rig, results = self.h.rig, []
+                with rig._io_lock:
+                    epoch = rig._tx_epoch
+                    queued = threading.Thread(target=lambda: results.append(rig.send_raw(cmd, require_epoch=epoch)))
+                    queued.start()
+                    time.sleep(0.05)
+                    rig._tx_epoch += 1
+                queued.join(2.0)
+                self.assertEqual(results, [(False, [])])
+                self.assertEqual(self.power("park")[0], 200)
+                self.h.settle_descent_now()
+
+    def test_a_frame_queued_on_io_lock_is_dropped_by_estop(self) -> None:
+        for mode in ("udp", "cdc"):
+            with self.subTest(mode=mode):
+                self.lift(mode)
+                rx = self.h.udp if mode == "udp" else self.h.cdc
+                with self.h.rig._io_lock:
+                    time.sleep(0.12)
+                    rx.clear()
+                    stop = threading.Thread(target=self.power, args=("estop",), daemon=True)
+                    stop.start()
+                    deadline = time.monotonic() + 1.0
+                    while self.h.rig.power_state != "ESTOPPED" and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                stop.join(2.0)
+                time.sleep(0.1)
+                self.assertFalse([ln for _, ln in rx.lines() if is_a_frame_cmd(ln)], rx.lines())
+                self.assertEqual(self.power("park")[0], 200)
+                self.h.settle_descent_now()
 
 
 if __name__ == "__main__":

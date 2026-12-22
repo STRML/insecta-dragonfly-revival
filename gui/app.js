@@ -580,8 +580,8 @@
 
     const x1 = x * cy - y * sy;
     const y1 = x * sy + y * cy;
-    const y2 = y1 * cp + zShift * sp;
-    const z2 = -y1 * sp + zShift * cp;
+    const y2 = y1 * cp - zShift * sp;
+    const z2 = y1 * sp + zShift * cp;
 
     const fov = Math.min(w, h) * 1.48 * camZoom;
     const dist = 3000 + y2;
@@ -774,17 +774,16 @@
             LIFTED: "RIG: LIFTED (P3)",
             PARKED: "RIG: PARKED (P2)",
             PAUSED: "RIG: FROZEN",
-            ESTOPPED: "RIG: E-STOPPED",
+            ESTOPPED: s.park_remaining_s > 0 ? `RIG: E-STOPPED (${s.park_remaining_s.toFixed(1)}s)` : "RIG: E-STOPPED",
           }[s.power_state] || `RIG: ${s.power_state}`);
     $("pillPowerText").textContent = powLabel;
 
     $("btnResume").disabled = s.power_state !== "PAUSED";
     $("btnPause").disabled = s.power_state !== "LIFTED";
-    // Forbid re-lifting on real hardware unless fully PARKED or ESTOPPED (prevents 0x08010364 upward-runaway sign bug!)
-    $("btnLift").disabled = s.transport !== "sim" && ["LIFTING", "LIFTED", "PAUSED", "PARKING"].includes(s.power_state);
+    // Lift and travel changes wait until the rig is down, E-STOP included: P3 above center drives up (0x08010364)
+    const travelLocked = s.transport !== "sim" && !s.rig_down;
+    $("btnLift").disabled = travelLocked;
 
-    // Lock Travel Scale & 100% Full while elevated or descending on real hardware
-    const travelLocked = s.transport !== "sim" && ["LIFTING", "LIFTED", "PAUSED", "PARKING"].includes(s.power_state);
     const travelEl = $("tune_travel");
     if (travelEl) travelEl.disabled = travelLocked;
     $("btnTuneFull").disabled = travelLocked;
@@ -1157,7 +1156,7 @@
       pushUndo();
       // vel_limit=100 is slowest/nominal on 0.4.8-dev (vdiv.f32 bug at 0x0802068a!)
       const payload = { vel_limit: 100, accel: 40, gain: 50, response: 50, rpm_gain: 0 };
-      if (!isLiveHardware() || !["LIFTING", "LIFTED", "PAUSED", "PARKING"].includes(serverState?.power_state)) {
+      if (!isLiveHardware() || serverState?.rig_down) {
         payload.travel = 100;
       }
       api("/api/tuning", payload);

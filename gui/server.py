@@ -65,6 +65,11 @@ EXPECTED_BOARD_SERIALS = {
 }
 
 SESSION_TOKEN = secrets.token_urlsafe(32)
+
+PARK_DESCENT_S = 11.5  # P 2 from 140,000 counts takes ~11.2 s
+PARK_CRAWL_S = 80.0  # same descent while P 1 still has vel_limit crushed to ~1980 counts/s
+LATCH_GAP_S = 0.12  # firmware latches hold_zero after 150 ms without an A frame
+PROXY_HOLD_AFTER_S = 0.04
 MAX_POST_BYTES = 65536
 
 
@@ -346,13 +351,15 @@ def parse_insecta_reply(line: str) -> dict[str, Any] | None:
 
 
 # ---------------------------------------------------------------------------
-# Hardware Controller (Lock Hierarchy: self.lock -> self._io_lock)
+# Hardware Controller (Lock Hierarchy: _estop_lock / _a_tx_lock -> self.lock -> self._io_lock)
 # ---------------------------------------------------------------------------
 
 class RigController:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self._io_lock = threading.Lock()
+        self._a_tx_lock = threading.Lock()
+        self._estop_lock = threading.Lock()
         self._proxy_lock = threading.Lock()
         self._proc_lock = threading.Lock()
 
@@ -361,6 +368,7 @@ class RigController:
         self.detached_bench_mode = False
         self.max_slew_u16_per_sec = 10000.0
         self._tx_epoch = 0  # Incremented on stop/disarm/park/shutdown; prevents trailing A-frames
+        self._stop_seq = 0  # Incremented on E-STOP only; drops Park frames an E-STOP overtook
 
         self.udp_target_ip = "255.255.255.255"
         self.udp_port = 20108
@@ -371,8 +379,12 @@ class RigController:
 
         self.power_state = "PARKED"  # PARKED | PARKING | LIFTING | LIFTED | PAUSED | ESTOPPED
         self.lift_ready_at = 0.0
-        self.park_ready_at = 0.0
+        # When the physical rig is known to be down: inf = raised or unknown, future = P 2 descent running.
+        # Outlives transport switches, unlike power_state.
+        self.rig_down_at = 0.0
         self._last_a_tx_ts = 0.0
+        self._last_slew_ts = 0.0
+        self._unlatch_pending = False
         self._bench_move_until = 0.0
         self._vel_limit_crushed = False  # Set when CDC P 1 crushes config_.vel_limit to ~1980 counts/s
         self.pose = {"surge": 0.0, "sway": 0.0, "heave": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}
@@ -448,6 +460,18 @@ class RigController:
                     "Enable 'Detached Bench Mode' only when testing a mechanically disconnected actuator."
                 )
 
+    def rig_raised(self) -> bool:
+        return time.monotonic() < self.rig_down_at
+
+    def _require_rig_down(self, action_name: str) -> None:
+        if not self.rig_raised():
+            return
+        if math.isfinite(self.rig_down_at):
+            wait = f"P2 descent still running, wait {self.rig_down_at - time.monotonic():.1f} s"
+        else:
+            wait = "rig is raised, Park (P2) first"
+        raise PermissionError(f"Blocked '{action_name}': {wait}.")
+
     def _reset_pose_to_center(self) -> None:
         self.pose = {"surge": 0.0, "sway": 0.0, "heave": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}
         self.axis_override = False
@@ -491,10 +515,13 @@ class RigController:
 
             now_s = time.monotonic()
             lift_rem = max(0.0, round(self.lift_ready_at - now_s, 1)) if self.power_state == "LIFTING" else 0.0
-            park_rem = max(0.0, round(self.park_ready_at - now_s, 1)) if self.power_state == "PARKING" else 0.0
+            raised = self.rig_raised()
+            park_rem = max(0.0, round(self.rig_down_at - now_s, 1)) if math.isfinite(self.rig_down_at) else 0.0
             warnings = list(self.safety_warnings)
             if self.transport == "udp" and self.udp_bind_ip == "0.0.0.0" and self.udp_target_ip == "255.255.255.255":
                 warnings.append("macOS 0.0.0.0 -> 255.255.255.255 routes via Wi-Fi! Select your Ethernet interface (en6) in Tab 4.")
+            if self.transport != "sim" and self.power_state == "ESTOPPED" and self.rig_down_at == math.inf:
+                warnings.append("Rig is stopped while raised. Park (P2) before lifting.")
             if self.tuning["vel_limit"] < 100:
                 warnings.append(f"Insecta 0.4.8-dev vdiv bug (0x0802068a): vel_limit={self.tuning['vel_limit']}% runs FASTER than 100%! Keep vel_limit=100%.")
 
@@ -512,6 +539,7 @@ class RigController:
                 "power_state": self.power_state,
                 "lift_remaining_s": lift_rem,
                 "park_remaining_s": park_rem,
+                "rig_down": not raised,
                 "pose": dict(self.pose),
                 "axis_override": self.axis_override,
                 "target_axes_u16": tgt,
@@ -624,10 +652,10 @@ class RigController:
                 sock.close()
                 raise
 
-        # 3. If currently live on hardware, safely park and IMMEDIATELY transition state to PARKED/DISARMED
+        # 3. If currently live on hardware, disarm and park over the old transport first
         with self.lock:
             was_live_hw = self.transport != "sim" and self.power_state in ("LIFTING", "LIFTED", "PAUSED")
-            old_cmd = "P 2" if self.transport == "cdc" else "P2"
+            stop_seq = self._stop_seq
             if was_live_hw:
                 self._tx_epoch += 1
                 self.armed = False
@@ -635,13 +663,11 @@ class RigController:
                 self.wave["mode"] = "off"
                 self.streaming = False
                 self.proxy_forward = False
-                self.power_state = "PARKED"
+                self.power_state = "PARKING"
                 self._reset_pose_to_center()
         if was_live_hw:
-            for i in range(3):
-                self.send_raw(old_cmd, quiet=(i > 0))
-                time.sleep(0.03)
-            self.log_wire("SYS", "Auto-sent 3x Park before switching transport")
+            sent = self._send_park_frames(stop_seq)
+            self.log_wire("SYS" if sent >= 2 else "ERR", f"Auto-park before switching transport ({sent}/3 sent)")
 
         # 4. Atomically swap handles under lock hierarchy (self.lock -> self._io_lock)
         old_sock: socket.socket | None = None
@@ -680,7 +706,10 @@ class RigController:
                 self.wave["mode"] = "off"
                 self.streaming = False
                 self.proxy_forward = False
-                self.power_state = "PARKED"
+                if mode == "sim" or not self.rig_raised():
+                    self.power_state = "PARKED"
+                else:
+                    self.power_state = "PARKING" if math.isfinite(self.rig_down_at) else "ESTOPPED"
                 self._reset_pose_to_center()
                 self.transport = mode
                 self.udp_target_ip = new_udp_ip
@@ -725,7 +754,7 @@ class RigController:
         if detached_bench_mode is not None and not isinstance(detached_bench_mode, bool):
             raise ValueError("detached_bench_mode must be a boolean")
 
-        need_cdc_pause = False
+        need_stop = False
         with self.lock:
             if armed is True:
                 if self.transport == "sim":
@@ -742,13 +771,15 @@ class RigController:
                     self.proxy_forward = False
                     self.detached_bench_mode = False
                     self._bench_move_until = 0.0
-                    # If disarming while lifted/moving on hardware, halt cleanly (CDC P 1; UDP stops A -> 150ms hold_zero)
+                    # A frames stop on disarm, which halts UDP motion via the 150 ms latch. P 3 ignores that latch.
                     if self.transport != "sim" and self.power_state in ("LIFTING", "LIFTED", "PAUSED"):
+                        need_stop = self.transport == "cdc" or self.power_state == "LIFTING"
                         if self.power_state == "LIFTED":
                             self.power_state = "PAUSED"
                             self._hold_current_output_position()
-                        if self.transport == "cdc":
-                            need_cdc_pause = True
+                        elif self.power_state == "LIFTING":
+                            self.power_state = "ESTOPPED"
+                        if need_stop:
                             self._vel_limit_crushed = True
                     else:
                         self.axis_override = False
@@ -770,9 +801,20 @@ class RigController:
 
             if clean_slew is not None:
                 self.max_slew_u16_per_sec = clean_slew
+            epoch = self._tx_epoch
+            stop_cmd = "P 1" if self.transport == "cdc" else "P1"
 
-        if need_cdc_pause:
-            self.send_raw("P 1", flush_cdc=True)
+        if need_stop:
+            stops = 0
+            for i in range(2):
+                ok, _ = self.send_raw(stop_cmd, flush_cdc=(i == 0), require_epoch=epoch)
+                stops += ok
+                time.sleep(0.01)
+            with self.lock:
+                superseded = self._tx_epoch != epoch
+            if stops == 0 and not superseded:
+                self.broadcast_state()
+                raise RuntimeError("DISARM STOP TX FAILED — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
         self.broadcast_state()
         return {
             "ok": True,
@@ -785,7 +827,7 @@ class RigController:
         if flush_first:
             try:
                 termios.tcflush(fd, termios.TCOFLUSH)
-            except OSError:
+            except (OSError, termios.error):
                 pass
         view = memoryview(payload)
         sent = 0
@@ -805,12 +847,17 @@ class RigController:
                 raise OSError("CDC short write")
             sent += n
 
+    def _is_superseded(self, epoch: int | None, stop_seq: int | None = None) -> bool:
+        return (epoch is not None and self._tx_epoch != epoch) or (stop_seq is not None and self._stop_seq != stop_seq)
+
     def send_raw(self, line: str, expect_reply: bool = False, quiet: bool = False,
-                 flush_cdc: bool = False, require_epoch: int | None = None) -> tuple[bool, list[str]]:
+                 flush_cdc: bool = False, require_epoch: int | None = None,
+                 require_stop_seq: int | None = None) -> tuple[bool, list[str]]:
         """
         Send one CR-terminated ASCII command.
         If `require_epoch` is set (for live motion A-frames), verifies `self._tx_epoch == require_epoch`
         inside `_io_lock` so zero trailing motion frames can transmit after E-STOP/Park/Disarm.
+        `require_stop_seq` does the same for Park frames, which only an E-STOP may cancel.
         """
         clean = _validate_ascii_line(line)
         payload = (clean + "\r").encode("ascii")
@@ -819,7 +866,7 @@ class RigController:
         with self.lock:
             tr = self.transport
             udp_dest = (self.udp_target_ip, self.udp_port)
-            if require_epoch is not None and self._tx_epoch != require_epoch:
+            if self._is_superseded(require_epoch, require_stop_seq):
                 return False, replies
         if not quiet:
             self.log_wire("TX", f"[{tr}] {clean}")
@@ -838,7 +885,7 @@ class RigController:
         if tr == "udp":
             err_msg: str | None = None
             with self._io_lock:
-                if require_epoch is not None and self._tx_epoch != require_epoch:
+                if self._is_superseded(require_epoch, require_stop_seq):
                     return False, replies
                 sock = self.udp_sock
                 if sock is None:
@@ -875,7 +922,7 @@ class RigController:
         if tr == "cdc":
             err_msg = None
             with self._io_lock:
-                if require_epoch is not None and self._tx_epoch != require_epoch:
+                if self._is_superseded(require_epoch, require_stop_seq):
                     return False, replies
                 fd = self.cdc_fd
                 if fd is None:
@@ -932,7 +979,7 @@ class RigController:
         with self.lock:
             tr = self.transport
             udp_dest = (self.udp_target_ip, self.udp_port)
-            if require_epoch is not None and self._tx_epoch != require_epoch:
+            if self._is_superseded(require_epoch):
                 return False
         if not quiet:
             self.log_wire("TX", f"[{tr}] {' ; '.join(cleaned)}")
@@ -942,7 +989,7 @@ class RigController:
             return False
         err_msg: str | None = None
         with self._io_lock:
-            if require_epoch is not None and self._tx_epoch != require_epoch:
+            if self._is_superseded(require_epoch):
                 return False
             sock = self.udp_sock
             if sock is None:
@@ -1017,9 +1064,57 @@ class RigController:
 
     # -- High-level Insecta Power Commands --
 
-    def power_command(self, action: str) -> dict[str, Any]:
-        if action == "estop":
+    def _tuning_line(self) -> str:
+        with self.lock:
+            t = self.tuning
+            # vel_limit stays pinned to 100: 0x0802068a divides by it, so lower values run faster
+            return f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
+
+    def _restore_vel_limit(self, **send_opts: Any) -> bool:
+        """Undo the vel_limit crush P 1 leaves behind. Returns False if it is still crushed."""
+        with self.lock:
+            if not self._vel_limit_crushed:
+                return True
+        ok, _ = self.send_raw(self._tuning_line(), **send_opts)
+        if ok:
             with self.lock:
+                self._vel_limit_crushed = False
+        return ok
+
+    def _start_descent_timer(self) -> None:
+        self.rig_down_at = time.monotonic() + (PARK_CRAWL_S if self._vel_limit_crushed else PARK_DESCENT_S)
+
+    def _send_park_frames(self, stop_seq: int) -> int:
+        """
+        Send P 2 three times and start the descent timer. Returns how many frames went out.
+        Firmware swallows a lone P 2 after 150 ms without A frames, so fewer than two is not a park.
+        """
+        with self.lock:
+            tr = self.transport
+            crushed = tr != "sim" and self._vel_limit_crushed
+            if tr != "sim":
+                self.rig_down_at = math.inf
+        # Flush once, on whichever frame goes first: flushing at P 2 would discard the G queued ahead of it.
+        flush = tr == "cdc"
+        if crushed:
+            flush = not self._restore_vel_limit(flush_cdc=flush, require_stop_seq=stop_seq) and flush
+        sent = 0
+        for i in range(3):
+            ok, _ = self.send_raw("P 2" if tr == "cdc" else "P2", quiet=(i > 0),
+                                  flush_cdc=(i == 0 and flush), require_stop_seq=stop_seq)
+            sent += ok
+            if tr != "sim":
+                time.sleep(0.03)
+        with self.lock:
+            if tr != "sim" and sent >= 2 and self._stop_seq == stop_seq:
+                self._start_descent_timer()
+        return sent
+
+    def _estop_transmit(self) -> tuple[str, int, int]:
+        """Drop to ESTOPPED and send the stop frames. Returns (transport, frames sent, frames tried)."""
+        with self._estop_lock:
+            with self.lock:
+                self._stop_seq += 1
                 self._tx_epoch += 1
                 self.armed = False
                 self.detached_bench_mode = False
@@ -1028,26 +1123,35 @@ class RigController:
                 self.proxy_forward = False
                 self.power_state = "ESTOPPED"
                 self.lift_ready_at = 0.0
-                self.park_ready_at = 0.0
                 self._bench_move_until = 0.0
                 self._reset_pose_to_center()
                 tr = self.transport
-                if tr == "cdc":
-                    self._vel_limit_crushed = True
+                if tr != "sim" and self.rig_raised():
+                    self.rig_down_at = math.inf
 
-            # Send stop frames FIRST so UDP/CDC E-STOP is NEVER delayed behind libusb/Fibre cleanup!
-            # On CDC, send P 1 twice (10 ms apart) instead of 5x over 150 ms so we don't toggle hold_zero.
+            # CDC: P 1 twice, 10 ms apart. More would toggle hold_zero.
             cmd = "P 1" if tr == "cdc" else "P2"
             n_frames = 2 if tr == "cdc" else 5
             spacing = 0.01 if tr == "cdc" else 0.03
-            tx_successes = 0
+            sent = 0
             for i in range(n_frames):
                 ok, _ = self.send_raw(cmd, quiet=(i > 0), flush_cdc=(i == 0 and tr == "cdc"))
-                if ok:
-                    tx_successes += 1
+                sent += ok
                 if tr != "sim" and i + 1 < n_frames:
                     time.sleep(spacing)
+            if tr == "cdc":
+                with self.lock:
+                    self._vel_limit_crushed = True
+            elif tr == "udp" and sent >= 2:
+                self._restore_vel_limit()
+                with self.lock:
+                    self._start_descent_timer()
+            return tr, sent, n_frames
 
+    def power_command(self, action: str) -> dict[str, Any]:
+        if action == "estop":
+            # Stop frames go out before the slow libusb/Fibre cleanup.
+            tr, tx_successes, n_frames = self._estop_transmit()
             killed_cal, cal_idle_ok = self._kill_fibre_procs()
             if killed_cal and not cal_idle_ok:
                 self.log_wire("ERR", "E-STOP FIBRE IDLE ABORT FAILED — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
@@ -1062,9 +1166,12 @@ class RigController:
             return {"ok": True, "power_state": "ESTOPPED", "armed": False, "tx_sent": tx_successes}
 
         if action == "park":
-            with self.lock:
+            with self._estop_lock, self.lock:
+                stop_seq = self._stop_seq
                 self._tx_epoch += 1
                 prev_state = self.power_state
+                prev_lift_ready, prev_down_at = self.lift_ready_at, self.rig_down_at
+                prev_output = list(self.output_axes_u16)
                 self.wave["mode"] = "off"
                 self.streaming = False
                 self.proxy_forward = False
@@ -1072,36 +1179,24 @@ class RigController:
                 self._bench_move_until = 0.0
                 self._reset_pose_to_center()
                 tr = self.transport
-                t = dict(self.tuning)
-                was_crushed = self._vel_limit_crushed
-                if tr == "sim" or prev_state in ("PARKED", "ESTOPPED"):
-                    self.power_state = "PARKED"
-                    self.park_ready_at = 0.0
-                else:
-                    # Worst-case P 2 descent from 140,000 counts is ~11.2 s -> enforce 11.5 s PARKING settling
-                    self.power_state = "PARKING"
-                    self.park_ready_at = time.monotonic() + 11.5
-            # Restore crushed vel_limit before P 2 / P2 so Park doesn't crawl for 70 s!
-            if tr in ("cdc", "udp") and was_crushed:
-                g_cmd = f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
-                self.send_raw(g_cmd)
-                with self.lock:
-                    self._vel_limit_crushed = False
-            cmd = "P 2" if tr == "cdc" else "P2"
-            tx_ok_any = False
-            for i in range(3):
-                ok, _ = self.send_raw(cmd, quiet=(i > 0), flush_cdc=(i == 0 and tr == "cdc"))
-                tx_ok_any = tx_ok_any or ok
+                self.power_state = "PARKED" if tr == "sim" else "PARKING"
                 if tr != "sim":
-                    time.sleep(0.03)
-            if tr != "sim" and not tx_ok_any:
+                    self.rig_down_at = math.inf
+            sent = self._send_park_frames(stop_seq)
+            if tr != "sim" and sent < 2:
                 with self.lock:
+                    if self._stop_seq != stop_seq:
+                        raise RuntimeError("Park superseded by E-STOP")
                     self.armed = False
                     self.detached_bench_mode = False
-                    self.park_ready_at = 0.0
-                    if prev_state in ("LIFTING", "LIFTED", "PAUSED"):
-                        self.power_state = prev_state
-                self.log_wire("ERR", "PARK TX FAILED (0/3 sent) — DISARMED; HIT PHYSICAL AC CUTOFF!")
+                    if sent == 1:
+                        self.power_state = "ESTOPPED"
+                    else:
+                        self.lift_ready_at, self.rig_down_at = prev_lift_ready, prev_down_at
+                        self.output_axes_u16 = prev_output
+                        self._hold_current_output_position()
+                        self.power_state = "PAUSED" if prev_state == "LIFTED" else prev_state
+                self.log_wire("ERR", f"PARK TX FAILED ({sent}/3 sent) — DISARMED; HIT PHYSICAL AC CUTOFF!")
                 self.broadcast_state()
                 raise RuntimeError("PARK TX FAILED — DISARMED! Verify transport or hit physical AC cutoff.")
             self.broadcast_state()
@@ -1119,10 +1214,11 @@ class RigController:
                 if self.power_state == "LIFTED":
                     self.power_state = "PAUSED"
                     self._hold_current_output_position()
+                epoch = self._tx_epoch
                 if tr == "cdc":
                     self._vel_limit_crushed = True
             if tr == "cdc":
-                self.send_raw("P 1", flush_cdc=True)
+                self.send_raw("P 1", flush_cdc=True, require_epoch=epoch)
             else:
                 self.log_wire("SYS", "PAUSED (motion stream frozen — 150ms charge_pump holds zero velocity)")
             self.broadcast_state()
@@ -1139,6 +1235,8 @@ class RigController:
                         f"Blocked P3 Lift from {self.power_state}: Insecta 0.4.8-dev sign bug (0x08010364) drives UPWARD "
                         "into the upper limit if P3 is called above center. Park (P2) and wait for PARKED first!"
                     )
+                if self.transport != "sim":
+                    self._require_rig_down("P3 Lift")
                 self._tx_epoch += 1
                 epoch = self._tx_epoch
                 self.wave["mode"] = "off"
@@ -1146,7 +1244,6 @@ class RigController:
                 self.proxy_forward = False
                 self._reset_pose_to_center()
                 tr = self.transport
-                t = dict(self.tuning)
                 if tr == "sim":
                     self.power_state = "LIFTED"
                     self.lift_ready_at = 0.0
@@ -1154,16 +1251,17 @@ class RigController:
                     # Firmware P 3 takes 8.03 s (40% travel) to 8.94 s (100% travel) -> 10.0 s lockout!
                     self.power_state = "LIFTING"
                     self.lift_ready_at = time.monotonic() + 10.0
+                    self.rig_down_at = math.inf
             # On BOTH USB CDC and transparent USR-TCP232-T2 UDP, ALWAYS send G 0 100 ... before P3
             # (pins vel_limit=100 to avoid 0x0802068a vdiv inversion bug & restores after P 1).
             if tr in ("cdc", "udp"):
-                g_cmd = f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
-                g_ok, _ = self.send_raw(g_cmd, require_epoch=epoch)
+                g_ok, _ = self.send_raw(self._tuning_line(), require_epoch=epoch)
                 if not g_ok:
                     with self.lock:
                         if self._tx_epoch == epoch:
                             self.power_state = "PARKED"
                             self.lift_ready_at = 0.0
+                            self.rig_down_at = 0.0
                     self.broadcast_state()
                     raise RuntimeError(f"P3 Lift aborted: {tr.upper()} tuning TX failed or superseded")
                 with self.lock:
@@ -1175,6 +1273,7 @@ class RigController:
                     if self._tx_epoch == epoch:
                         self.power_state = "PARKED"
                         self.lift_ready_at = 0.0
+                        self.rig_down_at = 0.0
                 self.broadcast_state()
                 raise RuntimeError("P3 Lift TX failed or superseded by stop")
             self.broadcast_state()
@@ -1185,44 +1284,29 @@ class RigController:
                 self.require_motion_armed("P0 Resume")
                 if self.power_state != "PAUSED":
                     raise ValueError("Can only resume from PAUSED state; use P3 Lift from PARKED or ESTOPPED")
-                if time.monotonic() < self.lift_ready_at:
-                    raise ValueError("P3 lift settling lockout still active")
                 epoch = self._tx_epoch
                 self._hold_current_output_position()
-                self.power_state = "LIFTED"
+                if self.transport == "sim":
+                    self.power_state = "LIFTED"
                 tr = self.transport
-                t = dict(self.tuning)
-            if tr == "cdc":
-                # Restore config_.vel_limit crushed by P 1, reset charge_pump via A frame FIRST, then clear hold_zero via P 0!
-                g_cmd = f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
-                self.send_raw(g_cmd, require_epoch=epoch)
+            if tr != "sim":
+                g_ok, _ = self.send_raw(self._tuning_line(), require_epoch=epoch)
                 with self.lock:
-                    self._vel_limit_crushed = False
-                self._step_slew_and_send(0.0, quiet=True)
-                time.sleep(0.02)
-                ok, _ = self.send_raw("P 0", require_epoch=epoch)
-                if not ok:
-                    with self.lock:
-                        if self._tx_epoch == epoch:
-                            self.power_state = "PAUSED"
+                    superseded = self._is_superseded(epoch)
+                    if g_ok and not superseded:
+                        self._vel_limit_crushed = False
+                        self._unlatch_pending = True
+                        self.power_state = "LIFTED"
+                if g_ok and not superseded:
+                    self._step_slew_and_send(0.0, quiet=True)
+                with self.lock:
+                    resumed = self.power_state == "LIFTED" and not self._unlatch_pending and not self._is_superseded(epoch)
+                    if not resumed and not self._is_superseded(epoch):
+                        self.power_state = "PAUSED"
+                if not resumed:
                     self.broadcast_state()
                     raise RuntimeError("P0 Resume TX failed or superseded by stop")
-            else:
-                # Transparent USR-TCP232-T2 UDP: restore G 0 100 ..., reset charge_pump via A 1..6 FIRST, then P0!
-                g_cmd = f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
-                self.send_raw(g_cmd, expect_reply=False, require_epoch=epoch)
-                with self.lock:
-                    self._vel_limit_crushed = False
-                self._step_slew_and_send(0.0, quiet=True)
-                time.sleep(0.02)
-                ok, _ = self.send_raw("P0", expect_reply=False, require_epoch=epoch)
-                if not ok:
-                    with self.lock:
-                        if self._tx_epoch == epoch:
-                            self.power_state = "PAUSED"
-                    self.broadcast_state()
-                    raise RuntimeError("P0 Resume UDP TX failed or superseded by stop")
-                self.log_wire("SYS", "RESUMED motion output (sent G 0 -> A 1..6 -> P0 to clear charge_pump latch)")
+                self.log_wire("SYS", "RESUMED motion output (G 0 -> A 1..6 -> P0)")
             self.broadcast_state()
             return {"ok": True, "power_state": self.power_state, "armed": self.armed}
 
@@ -1232,56 +1316,68 @@ class RigController:
         """Native ODrive 0.4.8-dev UART4 A-commands (forwarded raw by transparent USR-TCP232-T2)."""
         return [f"A {idx} {val}" for idx, val in enumerate(axes, start=1)]
 
-    def _step_slew_and_send(self, dt: float, quiet: bool = True) -> None:
-        now_tx = time.monotonic()
-        need_p0_unlatch = False
-        with self.lock:
-            if self.power_state != "LIFTED":
-                return
-            if self.transport != "sim" and not self.armed:
-                return
-            if self.proxy_running and self.proxy_forward:
-                return
-            epoch = self._tx_epoch
-            target = list(self.target_axes_u16) if self.axis_override else compute_ik(self.pose)["u16"]
-            # Bound dt strictly by elapsed time since LAST wire A-frame (prevents stale last_stream 33x jumps!)
-            interval = 1.0 / max(15.0, min(60.0, float(self.stream_hz)))
-            if self._last_a_tx_ts > 0.0:
-                since_last = max(0.0, now_tx - self._last_a_tx_ts)
-                if self.transport in ("cdc", "udp") and since_last > 0.12:
-                    need_p0_unlatch = True
-                dt_c = min(dt, since_last, interval * 1.5)
-            else:
-                dt_c = min(dt, interval)
-            dt_c = max(0.0, min(0.1, dt_c))
-            max_step = self.max_slew_u16_per_sec * dt_c
-            for i in range(6):
-                diff = float(target[i]) - self.output_axes_u16[i]
-                if abs(diff) <= max_step:
-                    self.output_axes_u16[i] = float(target[i])
-                else:
-                    self.output_axes_u16[i] += math.copysign(max_step, diff)
-            axes = [max(0, min(65535, int(round(v)))) for v in self.output_axes_u16]
-            tr = self.transport
-            a_lines = self._build_native_a_lines(axes)
-            self._last_a_tx_ts = now_tx
+    def _send_a_lines(self, tr: str, lines: list[str], quiet: bool, epoch: int) -> bool:
+        if tr != "cdc":
+            return self.send_udp_batch(lines, quiet=quiet, require_epoch=epoch)
+        return all(self.send_raw(ln, quiet=quiet, require_epoch=epoch)[0] for ln in lines)
 
-        if tr in ("udp", "sim"):
-            # Transparent USR-TCP232-T2 bridge forwards CR-delimited A 1..6 lines straight to all 3 ODrives' UART4!
-            if need_p0_unlatch and tr == "udp":
-                self.send_udp_batch(a_lines, quiet=quiet, require_epoch=epoch)
+    def _step_slew_and_send(self, dt: float, quiet: bool = True, proxy_axes: list[int] | None = None,
+                            proxy_tuning: str | None = None) -> bool:
+        """
+        Only writer of A frames. Slews toward the target, sends, and rolls the output back if nothing went out,
+        so output_axes_u16 never runs ahead of the rig. Clears the firmware latch with A -> 20 ms -> P 0 after a gap.
+        While FlyPT forwarding owns motion, worker calls only repeat the last output to keep the latch open.
+        """
+        with self._a_tx_lock:
+            with self.lock:
+                hw = self.transport != "sim"
+                if self.power_state != "LIFTED" or (hw and not self.armed):
+                    return False
+                now_tx = time.monotonic()
+                gap = now_tx - self._last_a_tx_ts
+                if proxy_axes is not None:
+                    if not (self.proxy_running and self.proxy_forward):
+                        return False
+                    self.axis_override = True
+                    self.target_axes_u16 = list(proxy_axes)
+                    max_dt = 0.05
+                elif self.proxy_running and self.proxy_forward:
+                    if gap < PROXY_HOLD_AFTER_S and not (hw and self._unlatch_pending):
+                        return False
+                    max_dt = 0.0
+                else:
+                    max_dt = 1.5 / max(15.0, min(60.0, float(self.stream_hz)))
+                epoch = self._tx_epoch
+                target = list(self.target_axes_u16) if self.axis_override else compute_ik(self.pose)["u16"]
+                dt_c = max(0.0, min(dt, now_tx - self._last_slew_ts, max_dt))
+                if dt_c > 0.0:
+                    self._last_slew_ts = now_tx
+                max_step = self.max_slew_u16_per_sec * dt_c
+                before = self.output_axes_u16
+                self.output_axes_u16 = [
+                    out + max(-max_step, min(max_step, float(tgt) - out)) for out, tgt in zip(before, target)
+                ]
+                axes = [max(0, min(65535, int(round(v)))) for v in self.output_axes_u16]
+                tr = self.transport
+                if hw and gap > LATCH_GAP_S:
+                    self._unlatch_pending = True
+                unlatch = hw and self._unlatch_pending
+
+            lines = ([proxy_tuning] if proxy_tuning else []) + self._build_native_a_lines(axes)
+            if not self._send_a_lines(tr, lines, quiet, epoch):
+                with self.lock:
+                    if not self._is_superseded(epoch):
+                        self.output_axes_u16 = before
+                return False
+            with self.lock:
+                self._last_a_tx_ts = now_tx
+            if unlatch:
                 time.sleep(0.02)
-                self.send_raw("P0", expect_reply=False, quiet=True, require_epoch=epoch)
-            else:
-                self.send_udp_batch(a_lines, quiet=quiet, require_epoch=epoch)
-        elif tr == "cdc":
-            for ln in a_lines:
-                ok, _ = self.send_raw(ln, expect_reply=False, quiet=quiet, require_epoch=epoch)
-                if not ok:
-                    break
-            if need_p0_unlatch:
-                time.sleep(0.02)
-                self.send_raw("P 0", expect_reply=False, quiet=True, require_epoch=epoch)
+                ok, _ = self.send_raw("P 0" if tr == "cdc" else "P0", quiet=True, require_epoch=epoch)
+                if ok:
+                    with self.lock:
+                        self._unlatch_pending = False
+            return True
 
     def push_tuning(self) -> None:
         with self.lock:
@@ -1289,11 +1385,8 @@ class RigController:
                 return
             epoch = self._tx_epoch
             tr = self.transport
-            t = dict(self.tuning)
-        if tr in ("cdc", "udp"):
-            # Pin G vel_limit to 100 on BOTH CDC and transparent USR-TCP232-T2 UDP due to 0x0802068a vdiv bug!
-            cmd = f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
-            self.send_raw(cmd, expect_reply=False, quiet=False, require_epoch=epoch)
+        if tr != "sim":
+            self.send_raw(self._tuning_line(), require_epoch=epoch)
 
     def push_tactile(self) -> None:
         with self.lock:
@@ -1327,16 +1420,15 @@ class RigController:
                 last_tick = now
                 should_stream = False
                 trip_watchdog = False
-                send_post_lift_p0: tuple[str, int] | None = None
+                lift_settled = False
 
                 with self.lock:
                     if self.power_state == "LIFTING" and now >= self.lift_ready_at:
                         self.power_state = "LIFTED"
-                        self._last_a_tx_ts = now
-                        if self.transport != "sim" and self.armed:
-                            send_post_lift_p0 = ("P 0" if self.transport == "cdc" else "P0", self._tx_epoch)
-                        self.log_wire("SYS", "P3 Lift settling complete (10s) -> LIFTED (sending P0 + unlocking live motion)")
-                    elif self.power_state == "PARKING" and now >= self.park_ready_at:
+                        lift_settled = True
+                        self._unlatch_pending = True
+                        self.log_wire("SYS", "P3 Lift settling complete (10s) -> LIFTED (A 1..6 -> P0, then live motion)")
+                    elif self.power_state == "PARKING" and now >= self.rig_down_at:
                         self.power_state = "PARKED"
                         self.log_wire("SYS", "P2 Park descent complete -> PARKED")
 
@@ -1382,7 +1474,7 @@ class RigController:
                             else:
                                 self.wave["mode"] = "off"
                         should_stream = True
-                    elif not trip_watchdog and not proxy_owns_tx and self.power_state == "LIFTED" and self.transport != "sim" and self.armed:
+                    elif not trip_watchdog and self.power_state == "LIFTED" and self.transport != "sim" and self.armed:
                         # Keep >= 15-20 Hz A keepalives running on armed LIFTED hardware so 150ms charge_pump never latches!
                         should_stream = True
                     elif not trip_watchdog and not proxy_owns_tx and self.streaming and self.power_state == "LIFTED":
@@ -1393,20 +1485,15 @@ class RigController:
                             should_stream = True
                     interval = 1.0 / max(15.0, min(60.0, float(self.stream_hz)))
 
-                if send_post_lift_p0 is not None and not trip_watchdog:
-                    p0_cmd, p0_ep = send_post_lift_p0
-                    # Send center A frame FIRST to reset charge_pump=0, THEN P0 to clear hold_zero!
-                    self._step_slew_and_send(0.0, quiet=True)
-                    time.sleep(0.02)
-                    self.send_raw(p0_cmd, expect_reply=False, quiet=False, require_epoch=p0_ep)
-                    last_stream = time.monotonic()
-
                 if trip_watchdog:
                     self.log_wire("ERR", "DEAD-MAN WATCHDOG (>2.5s no browser heartbeat) -> E-STOP + DISARM!")
                     try:
                         self.power_command("estop")
                     except Exception as exc:
                         self.log_wire("ERR", f"Watchdog E-STOP error: {exc}")
+                elif lift_settled:
+                    self._step_slew_and_send(0.0)
+                    last_stream = now
                 elif should_stream:
                     if (now - last_stream) >= interval:
                         self._step_slew_and_send(now - last_stream, quiet=True)
@@ -1496,8 +1583,8 @@ class RigController:
                         now_p = time.monotonic()
                         dt_p = max(0.0, min(0.2, now_p - last_pkt))
                         last_pkt = now_p
-                        fwd_lines: list[str] | None = None
-                        fwd_epoch = 0
+                        fwd_axes: list[int] | None = None
+                        parsed_g: tuple[int, int, int, int, int, int] | None = None
                         park_req = False
                         with self.lock:
                             self.proxy_packets += 1
@@ -1509,7 +1596,6 @@ class RigController:
                             parts = raw_lines[0].split() if len(raw_lines) == 1 else []
                             # Parse either FlyPT 14-arg A-frame OR native multi-line A 1..6 batch
                             parsed_axes: list[float] | None = None
-                            parsed_g: tuple[int, int, int, int, int, int] | None = None
                             if len(parts) >= 7 and parts[0] == "A":
                                 try:
                                     raw_axes = [_finite_float(parts[i], 0.0, 65535.0, f"A{i}") for i in range(1, 7)]
@@ -1550,26 +1636,7 @@ class RigController:
                                 # View-Only updates isolated preview ONLY — NEVER touches live targets!
                                 self.proxy_preview_axes_u16 = scaled
                                 if fwd and lifted:
-                                    fwd_epoch = self._tx_epoch
-                                    self.axis_override = True
-                                    self.target_axes_u16 = scaled
-                                    dt_eff = min(dt_p, max(0.0, now_p - self._last_a_tx_ts)) if self._last_a_tx_ts > 0.0 else min(dt_p, 0.05)
-                                    max_step = self.max_slew_u16_per_sec * dt_eff
-                                    for i in range(6):
-                                        diff = float(scaled[i]) - self.output_axes_u16[i]
-                                        if abs(diff) <= max_step:
-                                            self.output_axes_u16[i] = float(scaled[i])
-                                        else:
-                                            self.output_axes_u16[i] += math.copysign(max_step, diff)
-                                    out_axes = [max(0, min(65535, int(round(v)))) for v in self.output_axes_u16]
-                                    self._last_a_tx_ts = now_p
-                                    fwd_lines = []
-                                    if parsed_g is not None and parsed_g != last_fwd_g:
-                                        fwd_lines.append(
-                                            f"G 0 {parsed_g[0]} {parsed_g[1]} {parsed_g[2]} {parsed_g[3]} {parsed_g[4]} {parsed_g[5]}"
-                                        )
-                                        last_fwd_g = parsed_g
-                                    fwd_lines.extend(self._build_native_a_lines(out_axes))
+                                    fwd_axes = scaled
                             elif any(ln in ("P2", "P 2") for ln in raw_lines) and fwd:
                                 park_req = True
                             elif any(re.match(r"^P\s*0*3\b", ln, re.I) for ln in raw_lines):
@@ -1579,8 +1646,10 @@ class RigController:
                                 self.power_command("park")
                             except Exception:
                                 pass
-                        elif fwd_lines is not None:
-                            self.send_udp_batch(fwd_lines, quiet=True, require_epoch=fwd_epoch)
+                        elif fwd_axes is not None:
+                            g_line = f"G 0 {' '.join(map(str, parsed_g))}" if parsed_g and parsed_g != last_fwd_g else None
+                            if self._step_slew_and_send(dt_p, proxy_axes=fwd_axes, proxy_tuning=g_line) and g_line:
+                                last_fwd_g = parsed_g
                 finally:
                     sock.close()
                     with self.lock:
@@ -1746,6 +1815,7 @@ class RigController:
                 )
             if self.power_state in ("LIFTING", "LIFTED", "PAUSED", "PARKING"):
                 raise PermissionError("Blocked Calibration: Wait until rig is fully PARKED before calibrating over USB Fibre.")
+            self._require_rig_down("Calibration")
             if self.cal_status["running"]:
                 raise RuntimeError("Calibration already in progress")
             self._tx_epoch += 1
@@ -1868,7 +1938,7 @@ except Exception:
             # Re-verify interlocks & generation right before Popen so an E-STOP during setup cannot be bypassed!
             with self.lock:
                 with self._proc_lock:
-                    if not self.detached_bench_mode or self.power_state in ("LIFTING", "LIFTED", "PAUSED") or self._cal_gen != start_gen:
+                    if not self.detached_bench_mode or self.rig_raised() or self.power_state in ("LIFTING", "LIFTED", "PAUSED") or self._cal_gen != start_gen:
                         raise PermissionError("Calibration aborted before launch (E-STOP or bench mode cleared)")
                     self._cal_gen += 1
                     my_gen = self._cal_gen
@@ -1925,16 +1995,14 @@ except Exception:
             self.streaming = False
             self.proxy_forward = False
             need_park = self.power_state in ("LIFTING", "LIFTED", "PAUSED") and self.transport != "sim"
-            cmd = "P 2" if self.transport == "cdc" else "P2"
+            stop_seq = self._stop_seq
         self._stop_event.set()
         if self._worker.is_alive():
             self._worker.join(timeout=1.0)
         self.stop_proxy()
         self._kill_fibre_procs()
         if need_park:
-            for _ in range(3):
-                self.send_raw(cmd, quiet=True)
-                time.sleep(0.03)
+            self._send_park_frames(stop_seq)
         with self.lock:
             with self._io_lock:
                 if self.cdc_fd is not None:
@@ -2248,7 +2316,7 @@ class Handler(BaseHTTPRequestHandler):
                         lo = 0 if k == "rpm_gain" else (20 if k == "travel" else 10)
                         updates[k] = _finite_int(body[k], lo, 100, k)
                 with RIG.lock:
-                    if "travel" in updates and RIG.transport != "sim" and RIG.power_state in ("LIFTING", "LIFTED", "PAUSED", "PARKING"):
+                    if "travel" in updates and RIG.transport != "sim" and RIG.rig_raised():
                         if updates["travel"] != RIG.tuning["travel"]:
                             raise PermissionError(
                                 "Blocked Travel Scale change while elevated/descending: changing travel scale instantaneously steps "
@@ -2338,7 +2406,7 @@ class Handler(BaseHTTPRequestHandler):
                             raise PermissionError("Blocked raw 'A' command in console (bypasses power-state, slew-rate, and travel guards). Use Pose/Axis sliders.")
                         if lead == "X" and RIG.transport == "udp":
                             raise PermissionError("Blocked raw 'x' over UDP: broadcast 'x' would affect 3 boards at once!")
-                        if lead == "G" and RIG.transport != "sim" and RIG.power_state in ("LIFTING", "LIFTED", "PAUSED", "PARKING"):
+                        if lead == "G" and RIG.transport != "sim" and RIG.rig_raised():
                             raise PermissionError("Blocked raw 'G' while rig is elevated/descending (bypasses Travel Scale & vdiv guards). Use Tab 2 when PARKED.")
                     epoch = None if cmd in READONLY_QUERY_ALLOWLIST else RIG._tx_epoch
                 ok, replies = RIG.send_raw(cmd, expect_reply=True, require_epoch=epoch)
