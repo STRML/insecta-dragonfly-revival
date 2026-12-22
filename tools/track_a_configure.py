@@ -7,6 +7,7 @@ Run on macOS with the durable legacy Fibre v0.1 venv:
 
 import argparse
 import json
+import math
 import sys
 import time
 from pathlib import Path
@@ -19,6 +20,41 @@ EXPECTED_SERIALS = {
     "34": 0x0000207C35853056,
     "56": 0x0000207835843056,
 }
+
+
+EXPECTED_DRIVE_IDS = {"12": 120, "34": 121, "56": 122}
+
+IDLE_BOOT = {
+    "startup_motor_calibration": False,
+    "startup_encoder_offset_calibration": False,
+    "startup_encoder_index_search": False,
+    "startup_closed_loop_control": False,
+    "startup_sensorless_control": False,
+}
+CLOSED_LOOP_BOOT = {**IDLE_BOOT, "startup_encoder_index_search": True, "startup_closed_loop_control": True}
+
+
+def find_mismatches(obj, data: dict, prefix: str = "") -> list[str]:
+    """Fields whose value on the board differs from data (floats compared at float32 precision)."""
+    out: list[str] = []
+    for k, want in data.items():
+        path = f"{prefix}.{k}" if prefix else k
+        got = getattr(obj, k, None)
+        if isinstance(want, dict):
+            out += find_mismatches(got, want, path)
+        elif isinstance(want, float) and isinstance(got, (int, float)):
+            if not math.isclose(got, want, rel_tol=1e-5, abs_tol=1e-9):
+                out.append(f"{path}: want {want}, board has {got}")
+        elif got != want:
+            out.append(f"{path}: want {want!r}, board has {got!r}")
+    return out
+
+
+def report_mismatches(odrv, wanted: dict) -> bool:
+    bad = find_mismatches(odrv, wanted)
+    for line in bad:
+        print("  [mismatch]", line)
+    return bool(bad)
 
 
 def set_nested(obj, data: dict, prefix: str = "") -> tuple[int, list[str]]:
@@ -61,12 +97,26 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--board", choices=["12", "34", "56"], required=True)
     ap.add_argument("--config", type=Path, help="JSON config file to restore")
-    ap.add_argument("--safe-idle-boot", action="store_true", help="Force all startup_* flags False (zero motion on reboot)")
-    ap.add_argument("--enable-startup", action="store_true", help="Enable startup_encoder_index_search + startup_closed_loop_control and save")
+    boot = ap.add_mutually_exclusive_group()
+    boot.add_argument("--safe-idle-boot", action="store_true", help="Force all startup_* flags False (zero motion on reboot)")
+    boot.add_argument("--enable-startup", action="store_true", help="Enable startup_encoder_index_search + startup_closed_loop_control and save")
     ap.add_argument("--test-index", choices=["axis0", "axis1", "both"], help="Run index search + closed-loop check on specified axis")
     ap.add_argument("--save", action="store_true", help="Call save_configuration() and wait for reboot")
     ap.add_argument("--timeout", type=float, default=30.0)
     args = ap.parse_args()
+
+    wanted: dict = {}
+    if args.config:
+        wanted = json.loads(args.config.read_text())
+        want_id = EXPECTED_DRIVE_IDS[args.board]
+        ids = [wanted[ax]["controller"]["config"]["drive_id"] for ax in ("axis0", "axis1")]
+        if ids != [want_id, want_id]:
+            print(f"ERROR: {args.config} has drive_id {ids}, but Board {args.board} needs {want_id} on both axes!")
+            return 2
+    if args.safe_idle_boot or args.enable_startup:
+        for ax_name in ("axis0", "axis1"):
+            flags = IDLE_BOOT if args.safe_idle_boot else CLOSED_LOOP_BOOT
+            wanted.setdefault(ax_name, {}).setdefault("config", {}).update(flags)
 
     print(f"Connecting to ODrive 0.4.8 over USB (timeout {args.timeout}s)...")
     odrv = odrive.find_any(timeout=args.timeout)
@@ -78,31 +128,18 @@ def main() -> int:
     print("--- BEFORE ---")
     print_summary(odrv)
 
-    if args.config:
-        cfg = json.loads(args.config.read_text())
-        if args.safe_idle_boot:
-            for ax_name in ("axis0", "axis1"):
-                for k in list(cfg[ax_name]["config"].keys()):
-                    if k.startswith("startup_"):
-                        cfg[ax_name]["config"][k] = False
+    if wanted:
         # Ensure both axes are IDLE before writing config
         odrv.axis0.requested_state = 1
         odrv.axis1.requested_state = 1
         time.sleep(0.1)
-        written, skipped = set_nested(odrv, cfg)
+        written, skipped = set_nested(odrv, wanted)
         print(f"Wrote {written} config fields ({len(skipped)} skipped).")
         for s in skipped:
             print("  [skip]", s)
-
-    if args.enable_startup:
-        for ax_name in ("axis0", "axis1"):
-            ax = getattr(odrv, ax_name)
-            ax.config.startup_motor_calibration = False
-            ax.config.startup_encoder_offset_calibration = False
-            ax.config.startup_encoder_index_search = True
-            ax.config.startup_closed_loop_control = True
-            ax.config.startup_sensorless_control = False
-        print("Enabled startup_encoder_index_search + startup_closed_loop_control on both axes.")
+        if report_mismatches(odrv, wanted) or skipped:
+            print("ERROR: the board does not hold the requested config. Nothing was saved to flash.")
+            return 1
 
     if args.test_index:
         axes = ["axis0", "axis1"] if args.test_index == "both" else [args.test_index]
@@ -146,6 +183,8 @@ def main() -> int:
             print("  save_configuration() returned cleanly.")
         except Exception as exc:
             print(f"  save_configuration() raised {type(exc).__name__}: {exc!r}")
+            print("ERROR: config not confirmed in flash. Skipped the reboot, which would boot the old startup flags.")
+            return 1
         time.sleep(2.5)
         print("Calling reboot()...")
         try:
@@ -157,6 +196,9 @@ def main() -> int:
         odrv = odrive.find_any(serial_number=f"{expected:012X}", timeout=args.timeout)
         print("--- AFTER REBOOT ---")
         print_summary(odrv)
+        if report_mismatches(odrv, wanted):
+            print("ERROR: flash does not hold the requested config after reboot.")
+            return 1
     else:
         print("--- AFTER ---")
         print_summary(odrv)

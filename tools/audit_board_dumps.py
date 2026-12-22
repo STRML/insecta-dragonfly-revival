@@ -180,10 +180,14 @@ def inspect_dump(path: Path) -> dict:
     return info
 
 
-def diff_code(ref_path: Path, other_path: Path) -> None:
+def diff_code(ref_path: Path, other_path: Path) -> bool:
+    """Print the code-region diff. Returns False if either dump is too short to compare."""
     a = ref_path.read_bytes()[:CODE_SIZE]
     b = other_path.read_bytes()[:CODE_SIZE]
-    diffs = [(i, a[i], b[i]) for i in range(min(len(a), len(b))) if a[i] != b[i]]
+    if min(len(a), len(b)) < CODE_SIZE:
+        print(f"\n[ERROR] Cannot compare {ref_path.name} ({len(a)} code bytes) with {other_path.name} ({len(b)}): need {CODE_SIZE}")
+        return False
+    diffs = [(i, a[i], b[i]) for i in range(CODE_SIZE) if a[i] != b[i]]
     print(f"\n=== CODE DIFF: {ref_path.name} vs {other_path.name} ({len(diffs)} differing bytes) ===")
     non_serial = [d for d in diffs if not (SERIAL_LIT_OFF <= d[0] < SERIAL_LIT_OFF + 8)]
     for off, ba, bb in diffs[:32]:
@@ -195,6 +199,7 @@ def diff_code(ref_path: Path, other_path: Path) -> None:
         print("  [VERIFIED] ONLY the 8-byte serial literal at 0x0219a0 differs between these two boards!")
     elif not diffs:
         print("  [VERIFIED] Code regions are byte-for-byte identical!")
+    return True
 
 
 def main() -> int:
@@ -224,16 +229,13 @@ def main() -> int:
             print(f"    Axis0: drive_id={a0c['drive_id']}, trav_upper={a0c['trav_upper_lim']}, vel_lim={a0c['vel_limit']}, cur_lim/max={a0m['current_lim']}/{a0m['current_max']}A, enc_off={a0e['offset']} ({a0e['offset_float']}), R={a0m['phase_resistance']:.5f}Ω L={a0m['phase_inductance']*1e6:.2f}µH")
             print(f"    Axis1: drive_id={a1c['drive_id']}, trav_upper={a1c['trav_upper_lim']}, vel_lim={a1c['vel_limit']}, cur_lim/max={a1m['current_lim']}/{a1m['current_max']}A, enc_off={a1e['offset']} ({a1e['offset_float']}), R={a1m['phase_resistance']:.5f}Ω L={a1m['phase_inductance']*1e6:.2f}µH")
 
-    if len(args.dumps) > 1:
-        ref = args.dumps[0]
-        for other in args.dumps[1:]:
-            diff_code(ref, other)
+    compared = [diff_code(args.dumps[0], other) for other in args.dumps[1:]]
 
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(results, indent=2) + "\n")
         print(f"\nSaved JSON audit to {args.json_out}")
-    return 0
+    return 0 if all(compared) else 1
 
 
 if __name__ == "__main__":

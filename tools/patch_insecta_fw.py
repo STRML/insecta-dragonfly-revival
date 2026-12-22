@@ -40,10 +40,11 @@ ORIG_SERIAL_BYTES = struct.pack("<Q", ORIG_SERIAL_U64)
 
 
 def parse_serial(val: str) -> int:
+    """Accept 0x-hex, the bare 12-digit hex odrivetool prints, or the decimal printed by `c8` (14 digits)."""
     s = val.strip().lower()
     if s.startswith("0x"):
         num = int(s, 16)
-    elif any(c in "abcdef" for c in s):
+    elif len(s) == 12 or any(c in "abcdef" for c in s):
         num = int(s, 16)
     else:
         num = int(s, 10)

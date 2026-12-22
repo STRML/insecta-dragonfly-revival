@@ -5,14 +5,16 @@ Safe bench & rig tester for Insecta Dragonfly (Track A UDP/UART + Track B ODrive
 Safety design:
   - Defaults to vdiv-safe tuning (`100 40 50 50 0 100` on Track A: `vel_limit=100` is slowest nominal due to firmware `0x0802068a vdiv.f32` bug, `travel=100` matches boot `P3` center; Track B clamped <= 34.0 turns).
   - Supports --dry-run to inspect exact wire packets without touching network/serial ports.
-  - In UDP streaming mode, Ctrl-C automatically sends P2\\r (park) before exiting.
+  - In UDP streaming mode, Ctrl-C automatically parks before exiting.
+  - Park is always sent 3 times: after 150 ms without A frames the firmware swallows a single P2.
 
 Examples:
   # Track A — Transparent USR-TCP232-T2 UDP bridge (port 20108, pin en6 on macOS!)
   python3 tools/udp_rig_test.py udp p3 --iface en6 --dry-run
   python3 tools/udp_rig_test.py udp p2 --iface en6
-  python3 tools/udp_rig_test.py udp center --iface en6 --duration 3.0 --travel 100
-  python3 tools/udp_rig_test.py udp nudge --iface en6 --axis 5 --delta 1000 --duration 2.0
+  # center / nudge stream absolute positions, so the rig must already be lifted to center with p3
+  python3 tools/udp_rig_test.py udp center --at-center --iface en6 --duration 3.0 --travel 100
+  python3 tools/udp_rig_test.py udp nudge --at-center --iface en6 --axis 5 --delta 1000 --duration 2.0
 
   # Track A — Direct ODrive USB CDC / UART ASCII (460800 baud)
   python3 tools/udp_rig_test.py serial-a --port /dev/cu.usbmodemXXXX c8
@@ -30,6 +32,8 @@ import struct
 import sys
 import time
 
+PARK_REPEATS = 3
+KEEPALIVE_S = 0.05
 TRACK_B_MAX_TURNS = 34.0  # 34 turns * 15 mm = 510 mm hard safety ceiling
 
 
@@ -79,6 +83,12 @@ def send_udp(
         sock.close()
 
 
+def send_udp_park(args: argparse.Namespace) -> None:
+    for _ in range(PARK_REPEATS):
+        send_udp(args.host, args.port, b"P2\r", args.dry_run, args.bind_ip, args.iface)
+        time.sleep(0.03)
+
+
 def cmd_udp(args: argparse.Namespace) -> int:
     vel = max(100, int(args.vel))  # Firmware 0x0802068a vdiv bug: < 100 runs FASTER!
     travel = max(20, min(100, int(args.travel)))
@@ -94,10 +104,13 @@ def cmd_udp(args: argparse.Namespace) -> int:
         send_udp(args.host, args.port, g_pkt + b"P3\r", args.dry_run, args.bind_ip, args.iface)
         return 0
     if args.action == "p2":
-        send_udp(args.host, args.port, b"P2\r", args.dry_run, args.bind_ip, args.iface)
+        send_udp_park(args)
         return 0
 
-    axes = [32767] * 6
+    if not (args.at_center or args.dry_run):
+        print("Error: center/nudge jump a parked rig to mid-height. Lift with p3, wait 10 s, then add --at-center.", file=sys.stderr)
+        return 2
+    frame = build_track_a_frame([32767] * 6)
     if args.action == "nudge":
         if not (1 <= args.axis <= 6):
             print("Error: --axis must be 1..6", file=sys.stderr)
@@ -105,9 +118,8 @@ def cmd_udp(args: argparse.Namespace) -> int:
         if abs(args.delta) > 10000:
             print("Error: --delta capped at +/-10000 for safety (use FlyPT Mover for larger travel)", file=sys.stderr)
             return 2
-        axes[args.axis - 1] = 32767 + args.delta
+        frame = f"A {args.axis} {32767 + args.delta}\r".encode("ascii")
 
-    frame = build_track_a_frame(axes=axes)
     interval_s = max(0.005, args.interval_ms / 1000.0)  # Enforce >= 5 ms on Insecta 0.4.8-dev!
     if args.dry_run:
         print(f"[DRY-RUN INIT] {g_pkt!r} -> {frame!r} -> 20ms -> b'P0\\r'")
@@ -126,14 +138,17 @@ def cmd_udp(args: argparse.Namespace) -> int:
             time.sleep(interval_s)
     except KeyboardInterrupt:
         print("\nInterrupted! Sending P2 (park)...")
-        send_udp(args.host, args.port, b"P2\r", False, args.bind_ip, args.iface)
+        send_udp_park(args)
     return 0
 
 
-def open_serial_or_dry(port: str, baud: int, lines: list[bytes], dry_run: bool) -> int:
+def open_serial_or_dry(port: str, baud: int, lines: list[bytes], dry_run: bool,
+                       keepalive: bytes = b"", duration: float = 0.0) -> int:
     if dry_run:
         for ln in lines:
             print(f"[DRY-RUN SERIAL {port} @ {baud}] {ln!r}")
+        if keepalive:
+            print(f"[DRY-RUN SERIAL {port} @ {baud}] {keepalive!r} every {KEEPALIVE_S * 1000:.0f} ms for {duration} s")
         return 0
     try:
         import serial  # type: ignore
@@ -147,10 +162,16 @@ def open_serial_or_dry(port: str, baud: int, lines: list[bytes], dry_run: bool) 
             time.sleep(0.05)
             resp = ser.read_all()
             print(f"TX: {ln!r}  |  RX: {resp!r}")
+        end_t = time.monotonic() + duration
+        while keepalive and time.monotonic() < end_t:
+            ser.write(keepalive)
+            ser.flush()
+            time.sleep(KEEPALIVE_S)
     return 0
 
 
 def cmd_serial_a(args: argparse.Namespace) -> int:
+    keepalive = b""
     if args.action == "c8":
         lines = [b"c8\r"]
     elif args.action == "c80":
@@ -164,7 +185,7 @@ def cmd_serial_a(args: argparse.Namespace) -> int:
     elif args.action == "p3":
         lines = [build_track_a_tuning(), b"P 3\r"]
     elif args.action == "p2":
-        lines = [b"P 2\r"]
+        lines = [b"P 2\r"] * PARK_REPEATS
     elif args.action == "move":
         # Note: firmware `x` (0x0802169c) passes vel_setpoint=0 and cannot move the shaft;
         # use native A <axis> <u16> + P 0 unlatch on a detached bench actuator instead.
@@ -174,10 +195,12 @@ def cmd_serial_a(args: argparse.Namespace) -> int:
         if not (0 <= args.u16 <= 65535):
             print("Error: --u16 must be within 0..65535", file=sys.stderr)
             return 2
-        lines = [build_track_a_tuning(), f"A {args.axis} {args.u16}\r".encode("ascii"), b"P 0\r"]
+        # The shaft stops 150 ms after the last A frame, so keep sending it for --duration.
+        keepalive = f"A {args.axis} {args.u16}\r".encode("ascii")
+        lines = [build_track_a_tuning(), keepalive, b"P 0\r"]
     else:
         return 2
-    return open_serial_or_dry(args.port, args.baud, lines, args.dry_run)
+    return open_serial_or_dry(args.port, args.baud, lines, args.dry_run, keepalive, args.duration)
 
 
 def cmd_serial_b(args: argparse.Namespace) -> int:
@@ -214,7 +237,8 @@ def main() -> int:
     p_udp.add_argument("--port", type=int, default=20108)
     p_udp.add_argument("--bind-ip", default="", help="Optional local source IP to bind")
     p_udp.add_argument("--iface", default="", help="Optional NIC name for macOS IP_BOUND_IF (e.g. en6)")
-    p_udp.add_argument("--axis", type=int, default=1, help="Axis 1..6 for nudge")
+    p_udp.add_argument("--at-center", action="store_true", help="Confirm the rig is already lifted to center (required for center/nudge)")
+    p_udp.add_argument("--axis", type=int, default=1, help="Axis 1..6 for nudge (only this axis is commanded)")
     p_udp.add_argument("--delta", type=int, default=1000, help="16-bit offset from 32767 for nudge")
     p_udp.add_argument("--duration", type=float, default=2.0)
     p_udp.add_argument("--interval-ms", type=float, default=5.0)
@@ -231,6 +255,7 @@ def main() -> int:
     p_sa.add_argument("--baud", type=int, default=460800)
     p_sa.add_argument("--axis", type=int, default=5, help="Global axis 1..6 for native A move")
     p_sa.add_argument("--u16", type=int, default=32767, help="16-bit setpoint 0..65535 for native A move")
+    p_sa.add_argument("--duration", type=float, default=2.0, help="Seconds to keep a move's A frames alive")
     p_sa.add_argument("--dry-run", action="store_true")
 
     p_sb = sub.add_parser("serial-b", help="Track B: Native ODrive 0.5.6 ASCII serial (115200 baud)")
