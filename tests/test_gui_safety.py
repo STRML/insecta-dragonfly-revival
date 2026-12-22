@@ -30,7 +30,9 @@ import termios
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr
+from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stderr
 from pathlib import Path
 from typing import Any, Callable
 from unittest import mock
@@ -2300,43 +2302,110 @@ class TestRigHeightAndLatchRecovery(unittest.TestCase):
         st = self.h.state()
         self.assertEqual((st["power_state"], st["rig_down"]), ("ESTOPPED", False))
 
-    def hook_send(self, match: str, action: Callable[[], Any], nth: int = 1) -> Any:
-        """Run `action` right after the nth matching frame leaves, on the sending thread."""
+    @contextmanager
+    def hook_send(self, match: str, *calls: Callable[[], Any], nth: int = 1, before: bool = False) -> Iterator[list[Any]]:
+        """Around the nth matching frame, start each call on its own thread, 50 ms apart. Yields their results."""
         real, seen = self.h.rig.send_raw, []
+        results: list[Any] = [None] * len(calls)
+        workers: list[threading.Thread] = []
+
+        def overlap() -> None:
+            for i, call in enumerate(calls):
+                workers.append(threading.Thread(target=lambda i=i, call=call: results.__setitem__(i, call()), daemon=True))
+                workers[-1].start()
+                time.sleep(0.05)
 
         def send(line: str, **k: Any) -> Any:
-            res = real(line, **k)
-            if line.startswith(match):
+            hit = line.startswith(match)
+            if hit:
                 seen.append(line)
-                if len(seen) == nth:
-                    action()
+            hit = hit and len(seen) == nth
+            if hit and before:
+                overlap()
+            res = real(line, **k)
+            if hit and not before:
+                overlap()
             return res
-        return mock.patch.object(self.h.rig, "send_raw", side_effect=send)
+        with mock.patch.object(self.h.rig, "send_raw", side_effect=send):
+            yield results
+            for worker in workers:
+                worker.join(5.0)
+        self.assertEqual(len(workers), len(calls), f"{match!r} frame {nth} never went out")
 
-    def test_transport_switch_mid_park_never_counts_frames_on_the_new_link(self) -> None:
-        for mode in ("sim", "cdc"):
-            with self.subTest(mode=mode):
-                self.h.rig.rig_down_at = 0.0
-                self.lift()
-                switch = (lambda: self.h.post("/api/transport", {"mode": "sim"})) if mode == "sim" else self.h.configure_cdc
-                self.h.cdc.clear()
-                with self.hook_send("P2", switch):
-                    self.assertEqual(self.power("park")[0], 500)
-                self.h.settle_descent_now()
-                time.sleep(0.05)
-                self.assertFalse(self.h.state()["rig_down"])
-                self.assertEqual(self.h.cdc.lines(), [])
-                self.assertEqual(self.h.configure_udp()[0], 200)
-                self.assert_lift_refused()
+    def switch_to_sim(self) -> tuple[int, dict[str, Any]]:
+        return self.h.post("/api/transport", {"mode": "sim"})
 
-    def test_transport_switch_waits_for_estop_frames(self) -> None:
+    def disarm(self) -> tuple[int, dict[str, Any]]:
+        return self.h.post("/api/safety", {"armed": False})
+
+    def estop(self) -> tuple[int, dict[str, Any]]:
+        return self.power("estop")
+
+    def park(self) -> tuple[int, dict[str, Any]]:
+        return self.power("park")
+
+    def cdc_commands(self) -> list[str]:
+        time.sleep(0.05)
+        return [ln.strip()[:3] for _, ln in self.h.cdc.lines() if ln.startswith(("G", "P", "x"))]
+
+    def test_transport_switch_waits_for_park_and_estop_frames(self) -> None:
+        for stop, frames in ((self.park, 3), (self.estop, 5)):
+            for switch in (self.switch_to_sim, self.h.configure_cdc):
+                with self.subTest(stop=stop.__name__, switch=switch.__name__):
+                    self.h.rig.rig_down_at = 0.0
+                    self.lift()
+                    self.h.udp.clear()
+                    self.h.cdc.clear()
+                    with self.hook_send("P2", switch):
+                        self.assertEqual(stop()[0], 200)
+                    self.assertTrue(self.h.udp.wait_for(lambda p: sum(b.strip() == b"P2" for _, b in p) == frames))
+                    self.assertEqual(self.h.cdc.lines(), [])
+
+    def test_queued_switch_cannot_take_the_link_from_an_estop(self) -> None:
+        self.assertEqual(self.h.configure_cdc()[0], 200)
+        self.arm()
+        self.assertEqual(self.power("lift")[0], 200)
+        with self.hook_send("P 1", self.switch_to_sim, self.estop, before=True) as results:
+            self.assertEqual(self.disarm()[0], 200)
+        self.assertEqual([st for st, _ in results], [403, 200])
+        self.assertEqual(self.cdc_commands(), ["G 0", "P 3", "P 1", "P 1"])
+
+    def test_auto_park_goes_out_after_a_pending_freeze(self) -> None:
+        self.lift("cdc")
+        self.h.cdc.clear()
+        with self.hook_send("P 1", self.switch_to_sim, before=True) as results:
+            self.assertEqual(self.disarm()[0], 200)
+        self.assertEqual(results[0][0], 200)
+        self.assertEqual(self.cdc_commands(), ["P 1", "P 1", "G 0", "P 2", "P 2", "P 2"])
+
+    def test_failed_park_does_not_undo_a_newer_one(self) -> None:
         self.lift()
-        self.h.udp.clear()
-        switch = threading.Thread(target=self.h.post, args=("/api/transport", {"mode": "sim"}), daemon=True)
-        with self.hook_send("P2", switch.start):
-            self.assertEqual(self.power("estop")[0], 200)
-        switch.join(2.0)
-        self.assertTrue(self.h.udp.wait_for(lambda p: sum(b.strip() == b"P2" for _, b in p) == 5))
+        real, tries = self.h.rig.send_raw, []
+
+        def fail_first_three(line: str, **k: Any) -> Any:
+            if line == "P2":
+                tries.append(line)
+                if len(tries) <= 3:
+                    return False, []
+            return real(line, **k)
+        with mock.patch.object(self.h.rig, "send_raw", side_effect=fail_first_three):
+            with self.hook_send("P2", self.park, before=True) as results:
+                self.assertEqual(self.park()[0], 500)
+        self.assertEqual(results[0][0], 200)
+        self.assertEqual(self.h.state()["power_state"], "PARKING")
+
+    def test_estop_blocks_commands_until_its_cleanup_ends(self) -> None:
+        self.lift("cdc")
+        self.h.cdc.clear()
+        during: list[Any] = []
+
+        def slow_cleanup() -> tuple[bool, bool]:
+            during.append(self.park())
+            return False, True
+        with mock.patch.object(self.h.rig, "_kill_fibre_procs", side_effect=slow_cleanup):
+            self.assertEqual(self.estop()[0], 200)
+        self.assertEqual(during[0][0], 403)
+        self.assertEqual(self.cdc_commands(), ["P 1", "P 1"])
 
     def test_usb_park_cannot_lower_a_rig_lifted_over_ethernet(self) -> None:
         self.lift()
@@ -2363,32 +2432,9 @@ class TestRigHeightAndLatchRecovery(unittest.TestCase):
                 self.assertEqual(self.h.configure_cdc()[0], 200)
                 self.arm()
                 self.h.rig._mark_crushed()
-                with self.hook_send("G ", lambda: self.power("estop")):
+                with self.hook_send("G ", self.estop):
                     self.assertEqual(self.power(action)[0], 500)
                 self.assertTrue(self.h.rig._crushed_over)
-
-    def in_background(self, *calls: Callable[[], Any]) -> tuple[Callable[[], None], list[Any]]:
-        """A hook action that starts `calls` on another thread and gives them 100 ms to overlap, plus their results."""
-        results: list[Any] = []
-
-        def run() -> None:
-            results.extend(call() for call in calls)
-
-        def start() -> None:
-            worker = threading.Thread(target=run, daemon=True)
-            self.addCleanup(worker.join, 2.0)
-            worker.start()
-            time.sleep(0.1)
-        return start, results
-
-    def cdc_commands(self) -> list[str]:
-        return [ln.strip() for _, ln in self.h.cdc.lines() if ln.startswith(("G", "P"))]
-
-    def wait_results(self, results: list[Any], count: int) -> None:
-        deadline = time.monotonic() + 2.0
-        while len(results) < count and time.monotonic() < deadline:
-            time.sleep(0.01)
-        self.assertEqual(len(results), count)
 
     def test_restoring_one_link_does_not_restore_the_other(self) -> None:
         self.lift("cdc")
@@ -2399,7 +2445,7 @@ class TestRigHeightAndLatchRecovery(unittest.TestCase):
         self.h.cdc.clear()
         self.assertEqual(self.power("park")[0], 200)
         self.assertTrue(self.h.cdc.wait_for(lambda p: sum(b.strip() == b"P 2" for _, b in p) == 3))
-        self.assertTrue(self.cdc_commands()[0].startswith("G 0 100"), self.cdc_commands())
+        self.assertEqual(self.cdc_commands(), ["G 0", "P 2", "P 2", "P 2"])
 
     def test_console_cannot_smuggle_or_run_unsafe_commands_while_raised(self) -> None:
         self.lift("cdc")
@@ -2412,67 +2458,92 @@ class TestRigHeightAndLatchRecovery(unittest.TestCase):
         self.assertEqual([ln for _, ln in self.h.cdc.lines() if not ln.startswith("A ")], [])
         self.assertEqual(self.h.post("/api/query", {"cmd": "C 8 0"})[0], 200)
 
-    def test_park_after_a_slow_x_move_restores_speed_first(self) -> None:
-        moves = {"/api/test_move": {"motor": 0, "pos": 100.0, "speed": 100.0}, "/api/query": {"cmd": "x 0 100 1"}}
-        for path, body in moves.items():
-            with self.subTest(path=path):
-                self.lift("cdc")
-                self.assertEqual(self.h.post("/api/safety", {"detached_bench_mode": True})[0], 200)
-                self.assertEqual(self.h.post(path, body)[0], 200)
-                self.h.cdc.clear()
-                self.assertEqual(self.power("park")[0], 200)
-                self.assertTrue(self.h.cdc.wait_for(lambda p: sum(b.strip() == b"P 2" for _, b in p) == 3))
-                self.assertTrue(self.cdc_commands()[0].startswith("G 0 100"), self.cdc_commands())
-                self.h.settle_descent_now()
+    def test_x_move_is_refused_until_the_descent_ends(self) -> None:
+        self.lift("cdc")
+        self.assertEqual(self.h.post("/api/safety", {"detached_bench_mode": True})[0], 200)
+        self.assertEqual(self.park()[0], 200)
+        self.h.cdc.clear()
+        moves = (("/api/test_move", {"motor": 0, "pos": 100.0, "speed": 100.0}), ("/api/query", {"cmd": "x 0 100 1"}))
+        for path, body in moves:
+            self.assertEqual(self.h.post(path, body)[0], 403, path)
+        self.assertEqual(self.cdc_commands(), [])
+        self.h.settle_descent_now()
+        for path, body in moves:
+            self.assertEqual(self.h.post(path, body)[0], 200, path)
 
     def test_second_disarm_does_not_cancel_the_first_stop(self) -> None:
         self.assertEqual(self.h.configure_cdc()[0], 200)
         self.arm()
         self.assertEqual(self.power("lift")[0], 200)
-        self.h.cdc.clear()
-        real, first = self.h.rig.send_raw, threading.Event()
-        overlap, results = self.in_background(lambda: self.h.post("/api/safety", {"armed": False}))
-
-        def send(line: str, **k: Any) -> Any:
-            if line == "P 1" and not first.is_set():
-                first.set()
-                overlap()
-            return real(line, **k)
-        with mock.patch.object(self.h.rig, "send_raw", side_effect=send):
-            self.assertEqual(self.h.post("/api/safety", {"armed": False})[0], 200)
-        self.wait_results(results, 1)
+        with self.hook_send("P 1", self.disarm, before=True) as results:
+            self.assertEqual(self.disarm()[0], 200)
         self.assertEqual(results[0][0], 200)
-        self.assertTrue(self.h.cdc.wait_for(lambda p: sum(b.strip() == b"P 1" for _, b in p) == 2))
+        self.assertEqual(self.cdc_commands(), ["G 0", "P 3", "P 1", "P 1"])
 
     def test_park_requested_during_disarm_goes_out_after_the_freeze(self) -> None:
         self.lift("cdc")
         self.h.cdc.clear()
-        overlap, results = self.in_background(lambda: self.power("park"))
-        with self.hook_send("P 1", overlap):
-            self.assertEqual(self.h.post("/api/safety", {"armed": False})[0], 200)
-        self.wait_results(results, 1)
+        with self.hook_send("P 1", self.park) as results:
+            self.assertEqual(self.disarm()[0], 200)
         self.assertEqual(results[0][0], 200)
-        self.assertTrue(self.h.cdc.wait_for(lambda p: sum(b.strip() == b"P 2" for _, b in p) == 3))
-        self.assertEqual([c[:3] for c in self.cdc_commands()], ["P 1", "P 1", "G 0", "P 2", "P 2", "P 2"])
+        self.assertEqual(self.cdc_commands(), ["P 1", "P 1", "G 0", "P 2", "P 2", "P 2"])
 
     def test_arm_and_lift_during_estop_are_refused(self) -> None:
         self.assertEqual(self.h.configure_udp()[0], 200)
-        overlap, results = self.in_background(
-            lambda: self.h.post("/api/safety", {"armed": True}), lambda: self.power("lift"))
-        with self.hook_send("P2", overlap, nth=5):
-            self.assertEqual(self.power("estop")[0], 200)
-        self.wait_results(results, 2)
+        with self.hook_send("P2", self.arm_request, lambda: self.power("lift"), nth=5) as results:
+            self.assertEqual(self.estop()[0], 200)
         self.assertEqual([st for st, _ in results], [403, 403])
         self.assertNotIn("P3", [ln.strip() for _, ln in self.h.udp.lines()])
         self.assertEqual(self.h.state()["power_state"], "ESTOPPED")
 
+    def queue_behind_a_running_command(self, *calls: Callable[[], Any]) -> list[Any]:
+        with self.h.rig._command_lock:
+            pool = ThreadPoolExecutor(len(calls))
+            waiting = []
+            for call in calls:
+                waiting.append(pool.submit(call))
+                time.sleep(0.05)
+        self.addCleanup(pool.shutdown)
+        return [w.result(5.0) for w in waiting]
+
+    def test_command_queued_ahead_of_an_estop_is_refused(self) -> None:
+        self.assertEqual(self.h.configure_udp()[0], 200)
+        bench = lambda: self.h.post("/api/safety", {"detached_bench_mode": True})  # noqa: E731
+        results = self.queue_behind_a_running_command(self.arm_request, bench, self.park, self.estop)
+        self.assertEqual([st for st, _ in results], [403, 403, 403, 200])
+        st = self.h.state()
+        self.assertEqual((st["armed"], st["detached_bench_mode"]), (False, False))
+
+    def test_disarm_and_estop_together_send_one_freeze(self) -> None:
+        self.lift("cdc")
+        self.h.cdc.clear()
+        self.assertEqual([st for st, _ in self.queue_behind_a_running_command(self.disarm, self.estop)], [200, 200])
+        self.assertEqual(self.cdc_commands(), ["P 1", "P 1"])
+
+    def test_estop_during_auto_park_keeps_the_old_link(self) -> None:
+        self.lift("cdc")
+        self.h.cdc.clear()
+        with self.hook_send("P 2", self.estop) as results:
+            self.assertEqual(self.switch_to_sim()[0], 403)
+        self.assertEqual(results[0][0], 200)
+        self.assertEqual(self.cdc_commands(), ["P 2", "P 1", "P 1"])
+
+    def test_resume_waits_for_a_pending_freeze(self) -> None:
+        self.lift("cdc")
+        self.h.cdc.clear()
+        with self.hook_send("P 1", lambda: self.power("resume"), before=True) as results:
+            self.assertEqual(self.power("pause")[0], 200)
+        self.assertEqual(results[0][0], 200)
+        self.assertEqual(self.cdc_commands(), ["P 1", "G 0", "P 0"])
+
+    def arm_request(self) -> tuple[int, dict[str, Any]]:
+        return self.h.post("/api/safety", {"armed": True})
+
     def test_park_requested_during_estop_does_not_move_the_rig_afterwards(self) -> None:
         self.lift("cdc")
         self.h.cdc.clear()
-        overlap, results = self.in_background(lambda: self.power("park"))
-        with self.hook_send("P 1", overlap):
-            self.assertEqual(self.power("estop")[0], 200)
-        self.wait_results(results, 1)
+        with self.hook_send("P 1", self.park) as results:
+            self.assertEqual(self.estop()[0], 200)
         self.assertEqual(results[0][0], 403)
         self.assertEqual(self.cdc_commands(), ["P 1", "P 1"])
 
@@ -2502,7 +2573,7 @@ class TestRigHeightAndLatchRecovery(unittest.TestCase):
 
     def test_estop_after_the_last_park_frame_leaves_no_descent_timer(self) -> None:
         self.lift("cdc")
-        with self.hook_send("P 2", lambda: self.power("estop"), nth=3):
+        with self.hook_send("P 2", self.estop, nth=3):
             self.assertEqual(self.power("park")[0], 500)
         self.h.settle_descent_now()
         self.assertFalse(self.h.state()["rig_down"])

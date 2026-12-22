@@ -354,8 +354,9 @@ def parse_insecta_reply(line: str) -> dict[str, Any] | None:
 
 
 # ---------------------------------------------------------------------------
-# Hardware Controller (Lock Hierarchy: _a_tx_lock -> _stop_lock -> self.lock -> self._io_lock; E-STOP never takes _a_tx_lock)
-# _stop_lock is held while E-STOP or Disarm sends its frames, and while any command that could undo them changes state
+# Hardware Controller (Lock Hierarchy: _command_lock -> _a_tx_lock -> self.lock -> self._io_lock)
+# Commands run one at a time under _command_lock. Only E-STOP cuts in: it bumps _stop_seq first, which cancels the
+# running command's remaining frames, then waits its turn to send.
 # ---------------------------------------------------------------------------
 
 class RigController:
@@ -363,7 +364,7 @@ class RigController:
         self.lock = threading.RLock()
         self._io_lock = threading.Lock()
         self._a_tx_lock = threading.Lock()
-        self._stop_lock = threading.Lock()
+        self._command_lock = threading.Lock()
         self._proxy_lock = threading.Lock()
         self._proc_lock = threading.Lock()
 
@@ -391,10 +392,8 @@ class RigController:
         self._unlatch_pending = False
         self._bench_move_until = 0.0
         self._raised_over: str | None = None  # Link the rig was lifted over. USB reaches one board, UDP all three.
-        self._link_gen = 0  # Incremented when the transport handle changes; frames never spill onto a new link
         self._crushed_over: set[str] = set()  # Links whose boards P 1 left at ~1980 counts/s until G goes over that link
         self._estops_running = 0
-        self._crush_seq = 0
         self.pose = {"surge": 0.0, "sway": 0.0, "heave": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}
         self.axis_override = False
         self.target_axes_u16 = [32767] * 6
@@ -482,15 +481,24 @@ class RigController:
             wait = f"rig was lifted over {self._raised_over}. Switch back to that link and Park (P2) first"
         raise PermissionError(f"Blocked '{action_name}': {wait}.")
 
+    def require_rig_down_if_hw(self, action_name: str) -> None:
+        if self.transport != "sim":
+            self._require_rig_down(action_name)
+
     @contextmanager
-    def _unless_estop(self, action_name: str, after_frame: bool = False) -> Iterator[None]:
-        """Hold the locks for a state change. Refuses a request that overlaps an E-STOP, even one that had to wait."""
+    def _command(self, action_name: str) -> Iterator[int]:
+        """Run one command alone. Yields the _stop_seq to pass to _refuse_after_estop before each state change."""
         with self.lock:
-            seq, running = self._stop_seq, self._estops_running
-        with self._a_tx_lock if after_frame else nullcontext(), self._stop_lock, self.lock:
-            if running or self._stop_seq != seq:
-                raise PermissionError(f"Blocked '{action_name}': E-STOP was still being sent. Try again.")
-            yield
+            seq = self._stop_seq
+            if self._estops_running:
+                raise PermissionError(f"Blocked '{action_name}': E-STOP is still running. Try again.")
+        with self._command_lock:
+            yield seq
+
+    def _refuse_after_estop(self, action_name: str, seq: int) -> None:
+        with self.lock:
+            if self._stop_seq != seq:
+                raise PermissionError(f"Blocked '{action_name}': E-STOP came first. Try again.")
 
     def _link_id(self) -> str:
         if self.transport == "udp":
@@ -503,10 +511,8 @@ class RigController:
         self.rig_down_at = math.inf
 
     def _mark_crushed(self) -> None:
-        """Call before and after sending P 1, so a G that raced it is never taken as the restore."""
         with self.lock:
             self._crushed_over.add(self._link_id())
-            self._crush_seq += 1
 
     def _reset_pose_to_center(self) -> None:
         self.pose = {"surge": 0.0, "sway": 0.0, "heave": 0.0, "roll": 0.0, "pitch": 0.0, "yaw": 0.0}
@@ -668,7 +674,6 @@ class RigController:
 
         # 2. Pre-open UDP socket before parking (CDC re-open of same port happens after closing old)
         new_sock: socket.socket | None = None
-        new_fd: int | None = None
         if mode == "udp":
             sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             try:
@@ -689,10 +694,23 @@ class RigController:
                 sock.close()
                 raise
 
+        try:
+            with self._command("Transport switch") as stop_seq:
+                self._swap_transport(mode, stop_seq, new_sock, new_udp_ip, new_udp_port, new_udp_bind, new_cdc_port)
+        except Exception:
+            if new_sock is not None:
+                new_sock.close()
+            raise
+        finally:
+            self.broadcast_state()
+        return {"ok": True, "transport": self.transport, "armed": self.armed, "cdc_port": self.cdc_port}
+
+    def _swap_transport(self, mode: str, stop_seq: int, new_sock: socket.socket | None, new_udp_ip: str,
+                        new_udp_port: int, new_udp_bind: str, new_cdc_port: str) -> None:
         # 3. If currently live on hardware, disarm and park over the old transport first
         with self.lock:
+            self._refuse_after_estop("Transport switch", stop_seq)
             was_live_hw = self.transport != "sim" and self.power_state in ("LIFTING", "LIFTED", "PAUSED")
-            stop_seq = self._stop_seq
             if was_live_hw:
                 self._tx_epoch += 1
                 self.armed = False
@@ -708,12 +726,11 @@ class RigController:
 
         # 4. Atomically swap handles under lock hierarchy (self.lock -> self._io_lock)
         old_sock: socket.socket | None = None
-        old_fd: int | None = None
-        try:
-            # _stop_lock: let a running E-STOP finish its frames on the old link first
-            with self._stop_lock, self.lock:
+        new_fd: int | None = None
+        with self.lock:
+            self._refuse_after_estop("Transport switch", stop_seq)  # The E-STOP still needs the old link
+            try:
                 with self._io_lock:
-                    self._link_gen += 1
                     old_sock = self.udp_sock
                     old_fd = self.cdc_fd
                     self.udp_sock = None
@@ -764,27 +781,17 @@ class RigController:
                     self.log_wire("SYS", f"USB CDC open (DISARMED, read-only until armed) -> {self.cdc_port}")
                 else:
                     self.log_wire("SYS", "Simulation / Dry-Run mode active (no hardware output)")
-        except Exception:
-            if new_sock is not None:
-                try:
-                    new_sock.close()
-                except OSError:
-                    pass
-            with self.lock:
+            except Exception:
                 self.transport = "sim"
                 self.armed = False
                 self.power_state = "PARKED"
-            self.broadcast_state()
-            raise
-        finally:
-            if old_sock is not None:
-                try:
-                    old_sock.close()
-                except OSError:
-                    pass
-
-        self.broadcast_state()
-        return {"ok": True, "transport": self.transport, "armed": self.armed, "cdc_port": self.cdc_port}
+                raise
+            finally:
+                if old_sock is not None:
+                    try:
+                        old_sock.close()
+                    except OSError:
+                        pass
 
     def set_safety(self, armed: bool | None = None, detached_bench_mode: bool | None = None,
                    max_slew: float | None = None) -> dict[str, Any]:
@@ -795,11 +802,11 @@ class RigController:
         if detached_bench_mode is not None and not isinstance(detached_bench_mode, bool):
             raise ValueError("detached_bench_mode must be a boolean")
 
-        if armed:
-            with self._unless_estop("Arm"):
-                self._apply_safety(armed, detached_bench_mode, clean_slew)
+        if armed or detached_bench_mode:
+            with self._command("Arm / Bench Mode") as stop_seq:
+                self._apply_safety(armed, detached_bench_mode, clean_slew, stop_seq)
         else:
-            with self._stop_lock:
+            with self._command_lock:  # Disarm is never refused, not even during an E-STOP
                 self._apply_safety(armed, detached_bench_mode, clean_slew)
         self.broadcast_state()
         return {
@@ -809,10 +816,12 @@ class RigController:
             "max_slew_u16_per_sec": self.max_slew_u16_per_sec,
         }
 
-    def _apply_safety(self, armed: bool | None, detached_bench_mode: bool | None, clean_slew: float | None) -> None:
-        """Caller holds _stop_lock, so nothing but an E-STOP can overtake the stop frames sent here."""
+    def _apply_safety(self, armed: bool | None, detached_bench_mode: bool | None, clean_slew: float | None,
+                      stop_seq: int | None = None) -> None:
         need_stop = False
         with self.lock:
+            if stop_seq is not None:
+                self._refuse_after_estop("Arm / Bench Mode", stop_seq)
             if armed is True:
                 if self.transport == "sim":
                     raise ValueError("Switch transport to UDP or USB CDC before arming hardware")
@@ -830,7 +839,8 @@ class RigController:
                     self._bench_move_until = 0.0
                     # A frames stop on disarm, which halts UDP motion via the 150 ms latch. P 3 ignores that latch.
                     if self.transport != "sim" and self.power_state in ("LIFTING", "LIFTED", "PAUSED"):
-                        need_stop = self.transport == "cdc" or self.power_state == "LIFTING"
+                        # An E-STOP waiting for its turn sends its own P 1, and extra ones would toggle hold_zero
+                        need_stop = not self._estops_running and (self.transport == "cdc" or self.power_state == "LIFTING")
                         if self.power_state == "LIFTED":
                             self.power_state = "PAUSED"
                             self._hold_current_output_position()
@@ -858,18 +868,17 @@ class RigController:
 
             if clean_slew is not None:
                 self.max_slew_u16_per_sec = clean_slew
-            guard = {"require_stop_seq": self._stop_seq, "require_link": self._link_gen}
+            frame_seq = self._stop_seq
             stop_cmd = "P 1" if self.transport == "cdc" else "P1"
 
         if need_stop:
             stops = 0
             for i in range(2):
-                ok, _ = self.send_raw(stop_cmd, flush_cdc=(i == 0), **guard)
+                ok, _ = self.send_raw(stop_cmd, flush_cdc=(i == 0), require_stop_seq=frame_seq)
                 stops += ok
                 time.sleep(0.01)
-            self._mark_crushed()
             with self.lock:
-                superseded = self._stop_seq != guard["require_stop_seq"]
+                superseded = self._stop_seq != frame_seq
             if stops == 0 and not superseded:
                 self.broadcast_state()
                 raise RuntimeError("DISARM STOP TX FAILED — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
@@ -898,22 +907,20 @@ class RigController:
                 raise OSError("CDC short write")
             sent += n
 
-    def _is_superseded(self, epoch: int | None, stop_seq: int | None = None, link: int | None = None) -> bool:
+    def _is_superseded(self, epoch: int | None, stop_seq: int | None = None) -> bool:
         return (
             (epoch is not None and self._tx_epoch != epoch)
             or (stop_seq is not None and self._stop_seq != stop_seq)
-            or (link is not None and self._link_gen != link)
         )
 
     def send_raw(self, line: str, expect_reply: bool = False, quiet: bool = False,
                  flush_cdc: bool = False, require_epoch: int | None = None,
-                 require_stop_seq: int | None = None, require_link: int | None = None) -> tuple[bool, list[str]]:
+                 require_stop_seq: int | None = None) -> tuple[bool, list[str]]:
         """
         Send one CR-terminated ASCII command.
         If `require_epoch` is set (for live motion A-frames), verifies `self._tx_epoch == require_epoch`
         inside `_io_lock` so zero trailing motion frames can transmit after E-STOP/Park/Disarm.
         `require_stop_seq` does the same for Park frames, which only an E-STOP may cancel.
-        `require_link` pins a multi-frame burst to the link it started on.
         """
         clean = _validate_ascii_line(line)
         payload = (clean + "\r").encode("ascii")
@@ -922,9 +929,8 @@ class RigController:
         with self.lock:
             tr = self.transport
             udp_dest = (self.udp_target_ip, self.udp_port)
-            if self._is_superseded(require_epoch, require_stop_seq, require_link):
+            if self._is_superseded(require_epoch, require_stop_seq):
                 return False, replies
-            link = self._link_gen
         if not quiet:
             self.log_wire("TX", f"[{tr}] {clean}")
 
@@ -942,7 +948,7 @@ class RigController:
         if tr == "udp":
             err_msg: str | None = None
             with self._io_lock:
-                if self._is_superseded(require_epoch, require_stop_seq, link):
+                if self._is_superseded(require_epoch, require_stop_seq):
                     return False, replies
                 sock = self.udp_sock
                 if sock is None:
@@ -979,7 +985,7 @@ class RigController:
         if tr == "cdc":
             err_msg = None
             with self._io_lock:
-                if self._is_superseded(require_epoch, require_stop_seq, link):
+                if self._is_superseded(require_epoch, require_stop_seq):
                     return False, replies
                 fd = self.cdc_fd
                 if fd is None:
@@ -1038,7 +1044,6 @@ class RigController:
             udp_dest = (self.udp_target_ip, self.udp_port)
             if self._is_superseded(require_epoch):
                 return False
-            link = self._link_gen
         if not quiet:
             self.log_wire("TX", f"[{tr}] {' ; '.join(cleaned)}")
         if tr == "sim":
@@ -1047,7 +1052,7 @@ class RigController:
             return False
         err_msg: str | None = None
         with self._io_lock:
-            if self._is_superseded(require_epoch, None, link):
+            if self._is_superseded(require_epoch):
                 return False
             sock = self.udp_sock
             if sock is None:
@@ -1129,25 +1134,15 @@ class RigController:
             return f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
 
     def _send_tuning(self, **send_opts: Any) -> bool:
-        """Send G, which undoes the vel_limit crush P 1 leaves behind. False if it failed or P 1 raced it."""
-        with self.lock:
-            seq, link_id = self._crush_seq, self._link_id()
-            send_opts.setdefault("require_link", self._link_gen)
+        """Send G, which undoes the vel_limit crush P 1 leaves behind. Only commands call this, so P 1 cannot race it."""
         ok, _ = self.send_raw(self._tuning_line(), **send_opts)
-        with self.lock:
-            restored = ok and self._crush_seq == seq
-            if restored:
-                self._crushed_over.discard(link_id)
-        return restored
+        if ok:
+            with self.lock:
+                self._crushed_over.discard(self._link_id())
+        return ok
 
     def send_console(self, cmd: str, epoch: int | None) -> list[str]:
-        """Send one raw console command. `x` overwrites vel_limit, so Park has to restore it just as after P 1."""
-        slows_park = cmd[:1].lower() == "x"
-        if slows_park:
-            self._mark_crushed()
         ok, replies = self.send_raw(cmd, expect_reply=True, require_epoch=epoch)
-        if slows_park:
-            self._mark_crushed()
         self.broadcast_state()
         if not ok:
             raise RuntimeError(f"Command TX failed: {cmd}")
@@ -1164,42 +1159,28 @@ class RigController:
         """
         with self.lock:
             tr = self.transport
-            guard = {"require_stop_seq": stop_seq, "require_link": self._link_gen}
             crushed = tr != "sim" and bool(self._crushed_over)
             if tr != "sim":
                 self._mark_raised()
         # Flush once, on whichever frame goes first: flushing at P 2 would discard the G queued ahead of it.
         flush = tr == "cdc"
         if crushed:
-            flush = not self._send_tuning(flush_cdc=flush, **guard) and flush
+            flush = not self._send_tuning(flush_cdc=flush, require_stop_seq=stop_seq) and flush
         sent = 0
         for i in range(3):
-            ok, _ = self.send_raw("P 2" if tr == "cdc" else "P2", quiet=(i > 0), flush_cdc=(i == 0 and flush), **guard)
+            ok, _ = self.send_raw("P 2" if tr == "cdc" else "P2", quiet=(i > 0), flush_cdc=(i == 0 and flush), require_stop_seq=stop_seq)
             sent += ok
             if tr != "sim":
                 time.sleep(0.03)
         with self.lock:
-            if tr != "sim" and sent >= 2 and not self._is_superseded(None, stop_seq, guard["require_link"]):
+            if tr != "sim" and sent >= 2 and not self._is_superseded(None, stop_seq):
                 self._start_descent_timer()
         return sent
 
     def _estop_transmit(self) -> tuple[str, int, int]:
         """Drop to ESTOPPED and send the stop frames. Returns (transport, frames sent, frames tried)."""
-        with self.lock:  # Before waiting for _stop_lock, so everything queued ahead of the E-STOP is dropped
-            self._estops_running += 1
-            self._stop_seq += 1
-            self._tx_epoch += 1
-            self.armed = False
-        try:
-            return self._send_estop_frames()
-        finally:
+        with self._command_lock:
             with self.lock:
-                self._estops_running -= 1
-
-    def _send_estop_frames(self) -> tuple[str, int, int]:
-        with self._stop_lock:
-            with self.lock:
-                self.armed = False
                 self.detached_bench_mode = False
                 self.wave["mode"] = "off"
                 self.streaming = False
@@ -1209,7 +1190,6 @@ class RigController:
                 self._bench_move_until = 0.0
                 self._reset_pose_to_center()
                 tr = self.transport
-                link = self._link_gen
                 if tr != "sim" and self.rig_raised():
                     self.rig_down_at = math.inf
                 elif tr != "sim":
@@ -1223,40 +1203,53 @@ class RigController:
             if tr == "cdc":
                 self._mark_crushed()
             for i in range(n_frames):
-                ok, _ = self.send_raw(cmd, quiet=(i > 0), flush_cdc=(i == 0 and tr == "cdc"), require_link=link)
+                ok, _ = self.send_raw(cmd, quiet=(i > 0), flush_cdc=(i == 0 and tr == "cdc"))
                 sent += ok
                 if tr != "sim" and i + 1 < n_frames:
                     time.sleep(spacing)
-            if tr == "cdc":
-                self._mark_crushed()
-            elif tr == "udp" and sent >= 2:
+            if tr == "udp" and sent >= 2:
                 if self._crushed_over:
-                    self._send_tuning(require_link=link)
+                    self._send_tuning()
                 with self.lock:
                     self._start_descent_timer()
             return tr, sent, n_frames
 
     def power_command(self, action: str) -> dict[str, Any]:
-        if action == "estop":
-            # Stop frames go out before the slow libusb/Fibre cleanup.
-            tr, tx_successes, n_frames = self._estop_transmit()
-            killed_cal, cal_idle_ok = self._kill_fibre_procs()
-            if killed_cal and not cal_idle_ok:
-                self.log_wire("ERR", "E-STOP FIBRE IDLE ABORT FAILED — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
-                self.broadcast_state()
-                raise RuntimeError("CALIBRATION IDLE ABORT FAILED — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
-            if tr != "sim" and tx_successes < (2 if tr == "udp" else 1):  # The latch swallows a lone UDP P2
-                self.log_wire("ERR", f"E-STOP TX FAILED (0/{n_frames} sent) — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
-                self.broadcast_state()
-                raise RuntimeError("SOFTWARE E-STOP TX FAILED — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
-            self.log_wire("SYS", f"E-STOP EXECUTED ({tx_successes}/{n_frames} stop frames sent, hardware DISARMED)")
-            self.broadcast_state()
-            return {"ok": True, "power_state": "ESTOPPED", "armed": False, "tx_sent": tx_successes}
+        if action != "estop":
+            with self._command(f"Power '{action}'") as stop_seq:
+                return self._run_power_action(action, stop_seq)
+        with self.lock:
+            self._estops_running += 1  # Refuses new commands until the cleanup is done too
+            self._stop_seq += 1
+            self._tx_epoch += 1
+            self.armed = False
+        try:
+            return self._run_estop()
+        finally:
+            with self.lock:
+                self._estops_running -= 1
 
+    def _run_estop(self) -> dict[str, Any]:
+        # Stop frames go out before the slow libusb/Fibre cleanup.
+        tr, tx_successes, n_frames = self._estop_transmit()
+        killed_cal, cal_idle_ok = self._kill_fibre_procs()
+        if killed_cal and not cal_idle_ok:
+            self.log_wire("ERR", "E-STOP FIBRE IDLE ABORT FAILED — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
+            self.broadcast_state()
+            raise RuntimeError("CALIBRATION IDLE ABORT FAILED — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
+        if tr != "sim" and tx_successes < (2 if tr == "udp" else 1):  # The latch swallows a lone UDP P2
+            self.log_wire("ERR", f"E-STOP TX FAILED ({tx_successes}/{n_frames} sent) — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
+            self.broadcast_state()
+            raise RuntimeError("SOFTWARE E-STOP TX FAILED — HIT PHYSICAL AC CUTOFF IMMEDIATELY!")
+        self.log_wire("SYS", f"E-STOP EXECUTED ({tx_successes}/{n_frames} stop frames sent, hardware DISARMED)")
+        self.broadcast_state()
+        return {"ok": True, "power_state": "ESTOPPED", "armed": False, "tx_sent": tx_successes}
+
+    def _run_power_action(self, action: str, stop_seq: int) -> dict[str, Any]:
         if action == "park":
-            # after_frame: let a frame in flight finish, so a failed park can restore exactly what was sent
-            with self._unless_estop("P2 Park", after_frame=True):
-                stop_seq = self._stop_seq
+            # _a_tx_lock: let a frame in flight finish, so a failed park can restore exactly what was sent
+            with self._a_tx_lock, self.lock:
+                self._refuse_after_estop("P2 Park", stop_seq)
                 self._tx_epoch += 1
                 prev_state = self.power_state
                 prev_lift_ready, prev_down_at = self.lift_ready_at, self.rig_down_at
@@ -1268,18 +1261,17 @@ class RigController:
                 self._bench_move_until = 0.0
                 self._reset_pose_to_center()
                 tr = self.transport
-                link = self._link_gen
                 self.power_state = "PARKED" if tr == "sim" else "PARKING"
                 if tr != "sim":
                     self._mark_raised()
             sent = self._send_park_frames(stop_seq)
             with self.lock:
-                if tr != "sim" and self._is_superseded(None, stop_seq, link):
-                    raise RuntimeError("Park superseded by E-STOP or a transport switch")
+                if tr != "sim" and self._stop_seq != stop_seq:
+                    raise RuntimeError("Park superseded by E-STOP")
                 if tr != "sim" and sent >= 2 and self.rig_down_at == math.inf:
                     self.power_state = "ESTOPPED"  # This link cannot reach every board that was lifted
-            if tr != "sim" and sent < 2:
-                with self.lock:
+                failed = tr != "sim" and sent < 2
+                if failed:
                     self.armed = False
                     self.detached_bench_mode = False
                     if sent == 1:
@@ -1289,6 +1281,7 @@ class RigController:
                         self.output_axes_u16 = prev_output
                         self._hold_current_output_position()
                         self.power_state = "PAUSED" if prev_state == "LIFTED" else prev_state
+            if failed:
                 self.log_wire("ERR", f"PARK TX FAILED ({sent}/3 sent) — DISARMED; HIT PHYSICAL AC CUTOFF!")
                 self.broadcast_state()
                 raise RuntimeError("PARK TX FAILED — DISARMED! Verify transport or hit physical AC cutoff.")
@@ -1296,7 +1289,8 @@ class RigController:
             return {"ok": True, "power_state": self.power_state, "armed": self.armed}
 
         if action == "pause":
-            with self._unless_estop("P1 Freeze"):
+            with self.lock:
+                self._refuse_after_estop("P1 Freeze", stop_seq)
                 if self.power_state in ("LIFTING", "PARKING"):
                     raise ValueError(f"Cannot Freeze while {self.power_state}; click P2 Park or E-STOP instead.")
                 self._tx_epoch += 1
@@ -1311,14 +1305,14 @@ class RigController:
             if tr == "cdc":
                 self._mark_crushed()
                 self.send_raw("P 1", flush_cdc=True, require_epoch=epoch)
-                self._mark_crushed()
             else:
                 self.log_wire("SYS", "PAUSED (motion stream frozen — 150ms charge_pump holds zero velocity)")
             self.broadcast_state()
             return {"ok": True, "power_state": self.power_state, "armed": self.armed}
 
         if action == "lift":
-            with self._unless_estop("P3 Lift"):
+            with self.lock:
+                self._refuse_after_estop("P3 Lift", stop_seq)
                 self.require_motion_armed("P3 Lift")
                 if self.cal_status["running"]:
                     raise PermissionError("Blocked P3 Lift: 36A Fibre calibration is currently running!")
@@ -1371,7 +1365,8 @@ class RigController:
             return {"ok": True, "power_state": self.power_state, "armed": self.armed}
 
         if action == "resume":
-            with self._unless_estop("P0 Resume"):
+            with self.lock:
+                self._refuse_after_estop("P0 Resume", stop_seq)
                 self.require_motion_armed("P0 Resume")
                 if self.power_state != "PAUSED":
                     raise ValueError("Can only resume from PAUSED state; use P3 Lift from PARKED or ESTOPPED")
@@ -1477,9 +1472,11 @@ class RigController:
         with self.lock:
             if self.transport != "sim" and not self.armed:
                 return
-            epoch = self._tx_epoch
-            tr = self.transport
-        if tr != "sim":
+        with self._command("Tuning"):
+            with self.lock:
+                epoch, tr = self._tx_epoch, self.transport
+                if tr == "sim" or not self.armed:
+                    return
             self._send_tuning(require_epoch=epoch)
 
     def push_tactile(self) -> None:
@@ -1925,7 +1922,7 @@ class RigController:
         try:
             self.stop_spin_monitor()
             # Release CDC handle cleanly WITHOUT clearing or re-enabling detached_bench_mode across an E-STOP!
-            with self.lock:
+            with self._command_lock, self.lock:
                 if self.transport == "cdc":
                     with self._io_lock:
                         if self.cdc_fd is not None:
@@ -1934,7 +1931,6 @@ class RigController:
                             except OSError:
                                 pass
                             self.cdc_fd = None
-                        self._link_gen += 1
                     self.transport = "sim"
                     self.armed = False
 
@@ -2097,7 +2093,12 @@ except Exception:
         self.stop_proxy()
         self._kill_fibre_procs()
         if need_park:
-            self._send_park_frames(stop_seq)
+            try:
+                with self._command("Shutdown park"):
+                    self._refuse_after_estop("Shutdown park", stop_seq)
+                    self._send_park_frames(stop_seq)
+            except PermissionError as exc:
+                self.log_wire("SYS", str(exc))
         with self.lock:
             with self._io_lock:
                 if self.cdc_fd is not None:
@@ -2453,6 +2454,7 @@ class Handler(BaseHTTPRequestHandler):
                     RIG.require_bench_mode_if_hw("Single-Motor x Move")
                     if RIG.transport == "udp":
                         raise PermissionError("Blocked 'x' over UDP: broadcast 'x' would move 3 boards simultaneously! Switch to USB CDC.")
+                    RIG.require_rig_down_if_hw("Single-Motor x Move")
                     RIG._bench_move_until = time.monotonic() + 10.0
                     epoch = RIG._tx_epoch
                 self._send_json({"ok": True, "replies": RIG.send_console(f"x {motor} {pos:.1f} {speed:.1f}", epoch)})
@@ -2497,8 +2499,9 @@ class Handler(BaseHTTPRequestHandler):
                             raise PermissionError("Blocked raw 'A' command in console (bypasses power-state, slew-rate, and travel guards). Use Pose/Axis sliders.")
                         if lead == "X" and RIG.transport == "udp":
                             raise PermissionError("Blocked raw 'x' over UDP: broadcast 'x' would affect 3 boards at once!")
-                        if lead == "C" and RIG.transport != "sim" and RIG.rig_raised():
-                            raise PermissionError("Blocked raw 'C' while rig is elevated/descending (C 3 calibrates at 36A, C 4 rewrites the travel limit). Park first.")
+                        # x cancels a P 2 descent and overwrites vel_limit, C 3 calibrates at 36A, C 4 rewrites the travel limit
+                        if lead in ("X", "C"):
+                            RIG.require_rig_down_if_hw(f"Raw '{lead}'")
                         if lead == "G" and RIG.transport != "sim" and RIG.rig_raised():
                             raise PermissionError("Blocked raw 'G' while rig is elevated/descending (bypasses Travel Scale & vdiv guards). Use Tab 2 when PARKED.")
                     epoch = None if cmd in READONLY_QUERY_ALLOWLIST else RIG._tx_epoch
