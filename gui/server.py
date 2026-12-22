@@ -47,7 +47,7 @@ import time
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -363,7 +363,7 @@ class RigController:
     def __init__(self) -> None:
         self.lock = threading.RLock()
         self._io_lock = threading.Lock()
-        self._a_tx_lock = threading.Lock()
+        self._a_tx_lock = threading.RLock()
         self._command_lock = threading.Lock()
         self._proxy_lock = threading.Lock()
         self._proc_lock = threading.Lock()
@@ -494,6 +494,16 @@ class RigController:
                 raise PermissionError(f"Blocked '{action_name}': E-STOP is still running. Try again.")
         with self._command_lock:
             yield seq
+
+    @contextmanager
+    def _between_frames(self, action_name: str, seq: int) -> Iterator[None]:
+        """Let the A frame in flight finish and hold off the next one. Gives up at once if an E-STOP comes first."""
+        while not self._a_tx_lock.acquire(timeout=0.01):
+            self._refuse_after_estop(action_name, seq)
+        try:
+            yield
+        finally:
+            self._a_tx_lock.release()
 
     def _refuse_after_estop(self, action_name: str, seq: int) -> None:
         with self.lock:
@@ -723,6 +733,14 @@ class RigController:
         if was_live_hw:
             sent = self._send_park_frames(stop_seq)
             self.log_wire("SYS" if sent >= 2 else "ERR", f"Auto-park before switching transport ({sent}/3 sent)")
+            if sent < 2:
+                with self.lock:
+                    self._refuse_after_estop("Transport switch", stop_seq)
+                    self.power_state = "ESTOPPED"
+                raise RuntimeError(
+                    "AUTO-PARK TX FAILED, so the switch was cancelled and the rig may still be moving. Hit E-STOP or the "
+                    "physical AC cutoff. If this link is dead, switch again to leave it."
+                )
 
         # 4. Atomically swap handles under lock hierarchy (self.lock -> self._io_lock)
         old_sock: socket.socket | None = None
@@ -731,6 +749,7 @@ class RigController:
             self._refuse_after_estop("Transport switch", stop_seq)  # The E-STOP still needs the old link
             try:
                 with self._io_lock:
+                    self._tx_epoch += 1  # Under _io_lock, so a frame queued for the old link cannot go out on the new one
                     old_sock = self.udp_sock
                     old_fd = self.cdc_fd
                     self.udp_sock = None
@@ -758,7 +777,6 @@ class RigController:
                     self.udp_sock = new_sock
                     self.cdc_fd = new_fd
 
-                self._tx_epoch += 1
                 self.armed = False
                 self.detached_bench_mode = False
                 self.wave["mode"] = "off"
@@ -1134,7 +1152,7 @@ class RigController:
             return f"G 0 100 {t['accel']} {t['gain']} {t['response']} {t['rpm_gain']} {t['travel']}"
 
     def _send_tuning(self, **send_opts: Any) -> bool:
-        """Send G, which undoes the vel_limit crush P 1 leaves behind. Only commands call this, so P 1 cannot race it."""
+        """Send G, which undoes the vel_limit crush P 1 leaves behind. Callers hold _command_lock, so P 1 cannot race it."""
         ok, _ = self.send_raw(self._tuning_line(), **send_opts)
         if ok:
             with self.lock:
@@ -1170,8 +1188,10 @@ class RigController:
         for i in range(3):
             ok, _ = self.send_raw("P 2" if tr == "cdc" else "P2", quiet=(i > 0), flush_cdc=(i == 0 and flush), require_stop_seq=stop_seq)
             sent += ok
+            if self._stop_seq != stop_seq:
+                break
             if tr != "sim":
-                time.sleep(0.03)
+                time.sleep(0.03)  # Also after the last frame: a flush or close right behind it would discard it
         with self.lock:
             if tr != "sim" and sent >= 2 and not self._is_superseded(None, stop_seq):
                 self._start_descent_timer()
@@ -1247,8 +1267,8 @@ class RigController:
 
     def _run_power_action(self, action: str, stop_seq: int) -> dict[str, Any]:
         if action == "park":
-            # _a_tx_lock: let a frame in flight finish, so a failed park can restore exactly what was sent
-            with self._a_tx_lock, self.lock:
+            # A failed park has to restore exactly what was sent
+            with self._between_frames("P2 Park", stop_seq), self.lock:
                 self._refuse_after_estop("P2 Park", stop_seq)
                 self._tx_epoch += 1
                 prev_state = self.power_state
@@ -1322,8 +1342,7 @@ class RigController:
                         f"Blocked P3 Lift from {self.power_state}: Insecta 0.4.8-dev sign bug (0x08010364) drives UPWARD "
                         "into the upper limit if P3 is called above center. Park (P2) and wait for PARKED first!"
                     )
-                if self.transport != "sim":
-                    self._require_rig_down("P3 Lift")
+                self.require_rig_down_if_hw("P3 Lift")
                 self._tx_epoch += 1
                 epoch = self._tx_epoch
                 self.wave["mode"] = "off"
@@ -1383,7 +1402,8 @@ class RigController:
                         self._unlatch_pending = True
                         self.power_state = "LIFTED"
                 if g_ok and not superseded:
-                    self._step_slew_and_send(0.0)
+                    with self._between_frames("P0 Resume", stop_seq):
+                        self._step_slew_and_send(0.0)
                 with self.lock:
                     resumed = self.power_state == "LIFTED" and not self._unlatch_pending and not self._is_superseded(epoch)
                     if not resumed and not self._is_superseded(epoch):
@@ -1899,7 +1919,7 @@ class RigController:
             raise RuntimeError(f"Legacy ODrive 0.4.12 venv not found at {LEGACY_PY}")
 
         # Atomically reserve calibration slot & disarm ALL hardware transports under self.lock!
-        with self.lock:
+        with self._command("Calibration") as stop_seq, self.lock:
             if not self.detached_bench_mode:
                 raise PermissionError(
                     "Blocked Calibration: Enable 'Detached Bench Mode' (Tab 1) first — calibration spins the motor shaft at 36A!"
@@ -1923,6 +1943,7 @@ class RigController:
             self.stop_spin_monitor()
             # Release CDC handle cleanly WITHOUT clearing or re-enabling detached_bench_mode across an E-STOP!
             with self._command_lock, self.lock:
+                self._refuse_after_estop("Calibration", stop_seq)  # The E-STOP still needs the CDC handle
                 if self.transport == "cdc":
                     with self._io_lock:
                         if self.cdc_fd is not None:
@@ -2028,6 +2049,7 @@ except Exception:
             env["DYLD_LIBRARY_PATH"] = "/opt/homebrew/lib"
             # Re-verify interlocks & generation right before Popen so an E-STOP during setup cannot be bypassed!
             with self.lock:
+                self._refuse_after_estop("Calibration", stop_seq)
                 with self._proc_lock:
                     if not self.detached_bench_mode or self.rig_raised() or self.power_state in ("LIFTING", "LIFTED", "PAUSED") or self._cal_gen != start_gen:
                         raise PermissionError("Calibration aborted before launch (E-STOP or bench mode cleared)")
@@ -2085,21 +2107,26 @@ except Exception:
             self.wave["mode"] = "off"
             self.streaming = False
             self.proxy_forward = False
-            need_park = self.power_state in ("LIFTING", "LIFTED", "PAUSED") and self.transport != "sim"
-            stop_seq = self._stop_seq
         self._stop_event.set()
         if self._worker.is_alive():
             self._worker.join(timeout=1.0)
         self.stop_proxy()
         self._kill_fibre_procs()
-        if need_park:
-            try:
-                with self._command("Shutdown park"):
-                    self._refuse_after_estop("Shutdown park", stop_seq)
+        try:
+            with self._command("Shutdown park") as stop_seq:
+                if self.transport != "sim" and self.power_state in ("LIFTING", "LIFTED", "PAUSED"):
                     self._send_park_frames(stop_seq)
-            except PermissionError as exc:
-                self.log_wire("SYS", str(exc))
-        with self.lock:
+        except PermissionError as exc:
+            self.log_wire("SYS", str(exc))
+        deadline = time.monotonic() + 5.0
+        while not self._close_handles(force=time.monotonic() > deadline):
+            time.sleep(0.02)
+
+    def _close_handles(self, force: bool) -> bool:
+        """Close both links between commands. Returns False while an E-STOP still needs them, unless forced."""
+        with self._command_lock, self.lock:
+            if self._estops_running and not force:
+                return False
             with self._io_lock:
                 if self.cdc_fd is not None:
                     try:
@@ -2113,6 +2140,7 @@ except Exception:
                     except OSError:
                         pass
                     self.udp_sock = None
+        return True
 
 
 # ---------------------------------------------------------------------------

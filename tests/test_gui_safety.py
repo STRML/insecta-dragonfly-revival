@@ -2144,6 +2144,114 @@ class TestRigHeightAndLatchRecovery(unittest.TestCase):
         self.h.settle_descent_now()
         self.assertFalse(self.h.state()["rig_down"])
 
+    def test_estop_during_calibration_setup_keeps_the_usb_link(self) -> None:
+        self.assertEqual(self.h.configure_cdc()[0], 200)
+        self.arm()
+        self.assertEqual(self.h.post("/api/safety", {"detached_bench_mode": True})[0], 200)
+        self.h.cdc.clear()
+        body = {"board": "56", "axis": "axis1", "confirmed_safe": True}
+        with tempfile.NamedTemporaryFile() as fake_py, mock.patch.object(server, "LEGACY_PY", Path(fake_py.name)), \
+                mock.patch.object(self.h.rig, "stop_spin_monitor", side_effect=self.estop), \
+                mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError("calibration launched")):
+            st, res = self.h.post("/api/calibration/run", body)
+        self.assertEqual(st, 403, res)
+        self.assertEqual(self.h.state()["transport"], "cdc")
+        self.assertEqual(self.cdc_commands(), ["P 1", "P 1"])
+
+    def test_calibration_queued_ahead_of_an_estop_never_launches(self) -> None:
+        self.assertEqual(self.h.configure_cdc()[0], 200)
+        self.arm()
+        self.assertEqual(self.h.post("/api/safety", {"detached_bench_mode": True})[0], 200)
+        self.h.cdc.clear()
+        body = {"board": "56", "axis": "axis1", "confirmed_safe": True}
+        with tempfile.NamedTemporaryFile() as fake_py, mock.patch.object(server, "LEGACY_PY", Path(fake_py.name)), \
+                mock.patch.object(server.subprocess, "Popen", side_effect=AssertionError("calibration launched")):
+            results = self.queue_behind_a_running_command(lambda: self.h.post("/api/calibration/run", body), self.estop)
+        self.assertEqual([st for st, _ in results], [403, 200])
+        self.assertEqual(self.cdc_commands(), ["P 1", "P 1"])
+
+    def assert_shutdown_lets_frames_finish(self, stop: Callable[[], Any], frames: int) -> None:
+        self.lift()
+        self.h.udp.clear()
+        with self.hook_send("P2", self.h.rig.shutdown):
+            self.assertEqual(stop()[0], 200)
+        self.assertTrue(self.h.udp.wait_for(lambda p: sum(b.strip() == b"P2" for _, b in p) == frames))
+
+    def test_shutdown_does_not_park_after_an_estop(self) -> None:
+        self.lift("cdc")
+        self.h.cdc.clear()
+        with mock.patch.object(self.h.rig, "stop_proxy", side_effect=self.estop):
+            self.h.rig.shutdown()
+        self.assertEqual(self.cdc_commands(), ["P 1", "P 1"])
+
+    def test_shutdown_lets_a_running_park_finish(self) -> None:
+        self.assert_shutdown_lets_frames_finish(self.park, 3)
+
+    def test_shutdown_lets_a_running_estop_finish(self) -> None:
+        self.assert_shutdown_lets_frames_finish(self.estop, 5)
+
+    def test_estop_during_shutdown_park_still_gets_the_link(self) -> None:
+        self.lift("cdc")
+        self.h.cdc.clear()
+        with self.hook_send("P 2", self.estop) as results:
+            self.h.rig.shutdown()
+        self.assertEqual(results[0][0], 200)
+        self.assertEqual(self.cdc_commands(), ["P 2", "P 1", "P 1"])
+
+    def test_links_stay_open_while_an_estop_waits_its_turn(self) -> None:
+        self.lift()
+        rig = self.h.rig
+        with mock.patch.object(rig, "_estops_running", 1):
+            self.assertFalse(rig._close_handles(force=False))
+            self.assertIsNotNone(rig.udp_sock)
+            self.assertTrue(rig._close_handles(force=True))
+        self.assertIsNone(rig.udp_sock)
+
+    def test_estop_does_not_wait_for_a_park_that_waits_for_a_frame(self) -> None:
+        self.lift("cdc")
+        with ThreadPoolExecutor(2) as pool:
+            with self.h.rig._a_tx_lock:
+                self.h.cdc.clear()
+                park = pool.submit(self.park)
+                time.sleep(0.05)
+                stop = pool.submit(self.estop)
+                self.assertTrue(self.h.cdc.wait_for(lambda p: sum(b.strip() == b"P 1" for _, b in p) == 2, timeout=0.5))
+            self.assertEqual((park.result()[0], stop.result()[0]), (403, 200))
+
+    def test_cancelled_park_does_not_hold_up_the_estop(self) -> None:
+        self.lift("cdc")
+        self.h.cdc.clear()
+        started = time.monotonic()
+        with self.hook_send("P 2", self.estop, before=True):
+            self.assertEqual(self.park()[0], 500)
+        first_stop = min(ts for ts, ln in self.h.cdc.lines() if ln.startswith("P 1"))
+        self.assertLess(first_stop - started, 0.13)
+
+    def test_failed_auto_park_keeps_the_link_for_the_estop(self) -> None:
+        for lost in (3, 2):
+            with self.subTest(lost_frames=lost):
+                self.h.rig.rig_down_at = 0.0
+                self.assertEqual(self.h.configure_cdc()[0], 200)
+                self.arm()
+                self.assertEqual(self.power("lift")[0], 200)
+                real, tries = self.h.rig.send_raw, []
+
+                def lose(line: str, **k: Any) -> Any:
+                    if line == "P 2":
+                        tries.append(line)
+                        if len(tries) <= lost:
+                            return False, []
+                    return real(line, **k)
+                with mock.patch.object(self.h.rig, "send_raw", side_effect=lose):
+                    st, body = self.switch_to_sim()
+                self.assertEqual(st, 400, body)
+                self.assertIn("AC cutoff", body["error"])
+                self.assertEqual((self.h.state()["transport"], self.h.state()["rig_down"]), ("cdc", False))
+                self.h.cdc.clear()
+                self.assertEqual(self.estop()[0], 200)
+                self.assertEqual(self.cdc_commands(), ["P 1", "P 1"])
+                self.assertEqual(self.switch_to_sim()[0], 200, "A dead link must still be possible to leave")
+
     def test_shutdown_parks_a_raised_rig(self) -> None:
         self.lift()
         self.h.udp.clear()
