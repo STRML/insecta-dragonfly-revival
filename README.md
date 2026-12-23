@@ -50,7 +50,7 @@ Read the full story in **[TIMELINE.md](TIMELINE.md)**.
 | Motor drivers | 3x `24V ODRIVE V3.6` (STM32F405RGT6, `50W 0.5 Ohm` brake resistors) | Board silkscreen (`photos/08..11`), live `odrivetool` probe |
 | Ethernet bridge | **`USR-TCP232-T2`** transparent Ethernet-to-UART4 (`UDP 20108` -> `460,800` baud) | Central bay PCB silkscreen inspection (Dec 5, 2026) |
 | Power supply | Custom toroidal transformer (`14/07/21`) + axial diode bus + `1000 uF 35V` cap banks + `8.2 Ohm` AC soft-start | `20.97 V` live bus reading on Board 5-6 |
-| Motors | Carbon-sleeved BLDC outrunners, offset enclosed belt head, `4` pole pairs, `R ~ 0.031 Ohm`, `L ~ 89 uH` | `axis1-2.json`, Sector 11 NVM, live calibration |
+| Motors | Automotive EPS 12-slot, 8-pole inrunner BLDC motors wrapped in carbon-fiber vinyl, offset enclosed belt head, `4` pole pairs, `R ~ 0.031 Ohm`, `L ~ 89 uH` | `photos/15..17`, `axis1-2.json`, Sector 11 NVM, live calibration |
 | Encoders | Genuine ams `AS5047P-TS_EK_AB` V5.0 magnetic rotary encoders (`4096 CPR` ABI + index) | `photos/14-as5047p-magnetic-encoder-endcap-2026.jpg` |
 | Linear drive | `15 mm` pitch ballscrews, dual stainless guide rods, red bottom bumper, zero physical endstops | `photos/12-detached-actuator-ballscrew-2026.jpg` |
 | Soft travel limit | `140,000` counts = `34.18` turns (~`512.7 mm` at `15 mm` pitch) | `axis1-2.json`, `axis3-4.json` |
@@ -61,7 +61,7 @@ Read the full story in **[TIMELINE.md](TIMELINE.md)**.
     <td><img src="photos/08-board12-odrive-softstart-2026.jpg" alt="Board 1-2 ODrive v3.6 24V with 8.2 Ohm soft-start resistor" width="430"><br><sub>Board 1-2: 24V ODrive v3.6, yellow/green phases, 8.2 Ohm soft-start</sub></td>
   </tr>
   <tr>
-    <td><img src="photos/13-actuator-motor-belt-head-2026.jpg" alt="Actuator offset carbon-sleeved BLDC motor belt head" width="430"><br><sub>Offset enclosed belt-drive head and carbon-sleeved BLDC motor</sub></td>
+    <td><img src="photos/13-actuator-motor-belt-head-2026.jpg" alt="Actuator offset carbon-vinyl-wrapped automotive EPS BLDC motor belt head" width="430"><br><sub>Offset enclosed belt-drive head and carbon-vinyl-wrapped automotive EPS BLDC motor</sub></td>
     <td><img src="photos/14-as5047p-magnetic-encoder-endcap-2026.jpg" alt="ams AS5047P-TS_EK_AB V5.0 magnetic encoder PCB inside red CNC endcap" width="430"><br><sub>ams AS5047P-TS_EK_AB V5.0 magnetic encoder inside red CNC endcap</sub></td>
   </tr>
 </table>
@@ -111,9 +111,9 @@ Both firmware tracks are built and verified in this repo:
 - [x] Flashed all 3 boards to unlocked Insecta `0.4.8-dev` (`12 d0 -> 12 e0`) over USB DFU and verified live on silicon (`C 8 0` / `C 8 1` answered on Boards 1-2 and 3-4 despite different STM32 serials)
 - [x] Unified configs (`drive_id` `120`/`121`/`122`, `trav_upper_lim = 140000`, `vel_limit = 204800`) and verified index-search + closed-loop hold with zero errors on **5 of 6 axes** (Axes 1-5)
 - [x] Diffed `firmware-axis-56.bin` function-by-function against stock ODrive `fw-v0.4.8` ([insecta-vs-stock-odrive-0.4.8.md](kb/firmware/insecta-vs-stock-odrive-0.4.8.md)), documented 5 firmware bugs, and hardened the local Mission Control GUI (`gui/`) + stateful safety fuzzer (`tests/test_gui_safety.py`) around them
-- [x] Calibrated Axis 6 horizontally (`14.3 s`, `offset = -3638` exact match to 2023 NVM, `R = 0.02953 Ohm`, `L = 86.28 uH`), ran the first synchronized 5-leg `P3` lift (`pos = 70000`) & `P2` park over Ethernet (`en6`), and isolated Axis 6's `~0.016 Ohm` Phase B-C short to its external cable/plug/motor via an `M0 <-> M1` plug swap test (proving Board 5-6 `M0` & `M1` 100% healthy)
+- [x] Calibrated Axis 6 horizontally (`14.3 s`, `offset = -3638` exact match to 2023 NVM, `R = 0.02953 Ohm`, `L = 86.28 uH`), ran the first synchronized 5-leg `P3` lift (`pos = 70000`) & `P2` park over Ethernet (`en6`), and isolated Axis 6's Phase B-C short (`10.5 mOhm` loop fit, `~2.5-4.5 mOhm` external) to its external path via an `M0 <-> M1` plug swap test (proving Board 5-6 `M0` & `M1` 100% healthy)
 - [x] Confirmed the PSU Ethernet bridge is a transparent **`USR-TCP232-T2`** (zero MCU translator) and updated `gui/server.py`, `tools/udp_rig_test.py`, `build/profiles/DragonFly-TrackA-Safe.Mover`, and `tests/test_gui_safety.py` to send native `G 0 100 ...` + atomic 6-line `A 1..6` batches with `A -> P0` unlatch and macOS `IP_BOUND_IF` (`en6`) pinning
-- [ ] Locate and repair Axis 6's `~0.016 Ohm` Phase B-C short (3-pin aviation plug backshell / motor cable exit) and insulate exposed bare-copper UART4 splices (Boards 3-4, 5-6, and `USR-TCP232-T2` JST plug)
+- [ ] Finish isolating/repairing Axis 6's Phase B-C short (yellow **Amass `MT60`** plug missing Y-divider cap with paper-thin bare solder cups, Dec 22 teardown `photos/15..20`), clean motor rust/crust & insulate bare motor phase tabs, and insulate exposed bare-copper UART4 splices (Boards 3-4, 5-6, and `USR-TCP232-T2` JST plug)
 - [ ] Test live UDP Heave/waves over the transparent `USR-TCP232-T2` bridge, re-enable Axis 6 startup, and run full 6-DOF motion + FlyPT Mover verification
 
 Full bench-by-bench record in **[DEVICE_LOG.md](DEVICE_LOG.md)**.
