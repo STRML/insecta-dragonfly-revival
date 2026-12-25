@@ -36,3 +36,7 @@ Three `.Mover` configuration files exist in this repository: the original vendor
    - For sharp response without sluggishness: `EMALP` around `50–200` (higher = smoother) and `EMAHP` up to `500` (return-to-center speed); Jonathan cited `LP=200, HP=500` for flight sims (*DCS World*).
 4. **2 ms Streaming Caution:**
    - On Insecta's `0.4.8-dev` firmware, `2 ms` serial intervals caused ODrive lockups for community builders (`chiarelloa`, `Batty`) — keep `5 ms` or higher on Insecta firmware. Native `0.5.6` handles `2 ms` cleanly.
+5. **Stop-String (`P2<13>`) Nuance & Profile Hygiene:**
+   - `build/profiles/DragonFly-TrackA-Safe.Mover` keeps `<TXTStopString>P2&lt;13&gt;</TXTStopString>` (a single `P2<13>`), which works when stopping an **active stream** because `A` frames were just flowing within the last `150 ms` so `charge_pump` has not latched `hold_zero`.
+   - If the output has been silent for `>= 150 ms` (or when stopping from outside FlyPT Mover), the `charge_pump` latch swallows the first `P2` - always send `P2` 3× (as `tools/udp_rig_test.py` and `gui/server.py` do).
+   - Keep `.Mover` XML free of XML comments (`<!-- ... -->`) so FlyPT Mover's parser always loads cleanly, and keep Assetto Corsa `<CHKAutoConnect>False</CHKAutoConnect>` so opening the profile never auto-connects.

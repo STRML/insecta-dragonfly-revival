@@ -70,7 +70,7 @@
       <TXTName>SOURCE :: ASSETTO CORSA (MMF)</TXTName>
       <SHOptions.chkShowHide>True</SHOptions.chkShowHide>
       <SHInputValues.chkShowHide>True</SHInputValues.chkShowHide>
-      <CHKAutoConnect>True</CHKAutoConnect>
+      <CHKAutoConnect>False</CHKAutoConnect>
       <CHKTopMost>False</CHKTopMost>
     </CONTROLS>
   </SOURCE>

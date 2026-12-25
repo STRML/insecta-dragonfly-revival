@@ -238,5 +238,13 @@
       "max": 0.0,
       "min": 0.0
     }
+  },
+  "_insecta_meta": {
+    "schema_version": 1,
+    "board": "34",
+    "calibrated_axes": [
+      "axis0",
+      "axis1"
+    ]
   }
 }

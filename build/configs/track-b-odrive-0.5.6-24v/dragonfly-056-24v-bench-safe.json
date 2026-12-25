@@ -9,18 +9,18 @@
       "dir_gpio_pin": 2,
       "enable_sensorless_mode": false,
       "enable_step_dir": false,
-      "enable_watchdog": false,
-      "startup_closed_loop_control": true,
-      "startup_encoder_index_search": true,
+      "enable_watchdog": true,
+      "startup_closed_loop_control": false,
+      "startup_encoder_index_search": false,
       "startup_encoder_offset_calibration": false,
       "startup_homing": false,
       "startup_motor_calibration": false,
       "step_dir_always_on": false,
       "step_gpio_pin": 1,
-      "watchdog_timeout": 0.0,
+      "watchdog_timeout": 1.0,
       "calibration_lockin": {
         "accel": 20.0,
-        "current": 60.0,
+        "current": 36.0,
         "ramp_distance": 3.141592025756836,
         "ramp_time": 0.4000000059604645,
         "vel": 20.0
@@ -33,7 +33,7 @@
       },
       "general_lockin": {
         "accel": -20.0,
-        "current": 60.0,
+        "current": 36.0,
         "finish_distance": 100.0,
         "finish_on_distance": false,
         "finish_on_enc_idx": true,
@@ -81,7 +81,7 @@
         "torque_ramp_rate": 0.009999999776482582,
         "vel_gain": 0.166,
         "vel_integrator_gain": 0.0,
-        "vel_integrator_limit": Infinity,
+        "vel_integrator_limit": 20.0,
         "vel_limit": 20.0,
         "vel_limit_tolerance": 1.2,
         "vel_ramp_rate": 100.0,
@@ -149,8 +149,8 @@
     },
     "motor": {
       "config": {
-        "I_bus_hard_max": Infinity,
-        "I_bus_hard_min": -Infinity,
+        "I_bus_hard_max": 45.0,
+        "I_bus_hard_min": -10.0,
         "I_leak_max": 0.10000000149011612,
         "R_wL_FF_enable": false,
         "acim_autoflux_attack_gain": 10.0,
@@ -174,7 +174,7 @@
         "requested_current_range": 75.0,
         "resistance_calib_max_voltage": 5.0,
         "torque_constant": 0.05550000071525574,
-        "torque_lim": Infinity
+        "torque_lim": 5.0
       },
       "fet_thermistor": {
         "config": {
@@ -207,7 +207,7 @@
       "config": {
         "accel_limit": 200.0,
         "decel_limit": 50.0,
-        "vel_limit": 50.0
+        "vel_limit": 20.0
       }
     }
   },
@@ -221,18 +221,18 @@
       "dir_gpio_pin": 8,
       "enable_sensorless_mode": false,
       "enable_step_dir": false,
-      "enable_watchdog": false,
-      "startup_closed_loop_control": true,
-      "startup_encoder_index_search": true,
+      "enable_watchdog": true,
+      "startup_closed_loop_control": false,
+      "startup_encoder_index_search": false,
       "startup_encoder_offset_calibration": false,
       "startup_homing": false,
       "startup_motor_calibration": false,
       "step_dir_always_on": false,
       "step_gpio_pin": 7,
-      "watchdog_timeout": 0.0,
+      "watchdog_timeout": 1.0,
       "calibration_lockin": {
         "accel": -20.0,
-        "current": 60.0,
+        "current": 36.0,
         "ramp_distance": 3.141592025756836,
         "ramp_time": 0.4000000059604645,
         "vel": 20.0
@@ -245,7 +245,7 @@
       },
       "general_lockin": {
         "accel": -20.0,
-        "current": 60.0,
+        "current": 36.0,
         "finish_distance": 100.0,
         "finish_on_distance": false,
         "finish_on_enc_idx": true,
@@ -293,7 +293,7 @@
         "torque_ramp_rate": 0.009999999776482582,
         "vel_gain": 0.166,
         "vel_integrator_gain": 0.0,
-        "vel_integrator_limit": Infinity,
+        "vel_integrator_limit": 20.0,
         "vel_limit": 20.0,
         "vel_limit_tolerance": 1.2,
         "vel_ramp_rate": 100.0,
@@ -361,8 +361,8 @@
     },
     "motor": {
       "config": {
-        "I_bus_hard_max": Infinity,
-        "I_bus_hard_min": -Infinity,
+        "I_bus_hard_max": 45.0,
+        "I_bus_hard_min": -10.0,
         "I_leak_max": 0.10000000149011612,
         "R_wL_FF_enable": false,
         "acim_autoflux_attack_gain": 10.0,
@@ -386,7 +386,7 @@
         "requested_current_range": 75.0,
         "resistance_calib_max_voltage": 5.0,
         "torque_constant": 0.05550000071525574,
-        "torque_lim": Infinity
+        "torque_lim": 5.0
       },
       "fet_thermistor": {
         "config": {
@@ -419,7 +419,7 @@
       "config": {
         "accel_limit": 200.0,
         "decel_limit": 50.0,
-        "vel_limit": 50.0
+        "vel_limit": 20.0
       }
     }
   },
@@ -436,7 +436,7 @@
     "dc_bus_overvoltage_trip_level": 28.0,
     "dc_bus_undervoltage_trip_level": 8.0,
     "dc_max_negative_current": -0.019999999552965164,
-    "dc_max_positive_current": Infinity,
+    "dc_max_positive_current": 45.0,
     "enable_brake_resistor": true,
     "enable_can_a": true,
     "enable_dc_bus_overvoltage_ramp": true,
@@ -499,5 +499,10 @@
       "max": 0.0,
       "min": 0.0
     }
+  },
+  "_insecta_meta": {
+    "schema_version": 1,
+    "board": "track-b",
+    "calibrated_axes": []
   }
 }

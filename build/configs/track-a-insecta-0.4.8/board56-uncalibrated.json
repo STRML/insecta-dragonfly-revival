@@ -9,8 +9,8 @@
       "spin_up_acceleration": 400.0,
       "spin_up_current": 10.0,
       "spin_up_target_vel": 400.0,
-      "startup_closed_loop_control": true,
-      "startup_encoder_index_search": true,
+      "startup_closed_loop_control": false,
+      "startup_encoder_index_search": false,
       "startup_encoder_offset_calibration": false,
       "startup_motor_calibration": false,
       "startup_sensorless_control": false,
@@ -110,8 +110,8 @@
       "spin_up_acceleration": 400.0,
       "spin_up_current": 10.0,
       "spin_up_target_vel": 400.0,
-      "startup_closed_loop_control": true,
-      "startup_encoder_index_search": true,
+      "startup_closed_loop_control": false,
+      "startup_encoder_index_search": false,
       "startup_encoder_offset_calibration": false,
       "startup_motor_calibration": false,
       "startup_sensorless_control": false,
@@ -238,5 +238,10 @@
       "max": 0.0,
       "min": 0.0
     }
+  },
+  "_insecta_meta": {
+    "schema_version": 1,
+    "board": "56",
+    "calibrated_axes": []
   }
 }
