@@ -266,7 +266,8 @@ def compute_fk(lengths_mm: Sequence[float], initial_pose: Mapping[str, float] | 
 
     Lengths no rigid platform can reach still give the closest finite pose, with the worst leg error in residual_mm.
     feasible needs a fit within FK_FEASIBLE_MM and every leg above MIN_ELEVATION_DEG, the limit compute_ik also uses,
-    so one detached actuator run out on the bench reads as infeasible. Pass pose back as initial_pose to warm start.
+    so one actuator run out alone on the bench reads as infeasible above about 94 percent of its stroke. Pass pose back as
+    initial_pose to warm start.
     """
     if len(lengths_mm) != 6:
         raise ValueError(f"Expected 6 leg lengths, got {len(lengths_mm)}")
