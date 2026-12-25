@@ -130,7 +130,7 @@ def verify_serial_literal(bin_path: Path, expected_serial: int) -> None:
 def emit_hex(bin_path: Path, hex_path: Path) -> bool:
     objcopy = shutil.which("arm-none-eabi-objcopy")
     if not objcopy:
-        print("  [warn] arm-none-eabi-objcopy not found; skipping .hex generation")
+        print("  [warn] arm-none-eabi-objcopy not found; skipping .hex generation (an older .hex is removed)")
         return False
     subprocess.run(
         [
@@ -179,6 +179,8 @@ def write_image(
         if expected_serial is not None:
             verify_serial_literal(tmp_bin, expected_serial)
 
+        # A .hex left from an earlier image could be flashed in place of this one
+        hex_path.unlink(missing_ok=True)
         tmp_bin.replace(out_bin)
         tmp_bin = None
         if wrote_hex and tmp_hex.exists():

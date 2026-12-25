@@ -253,21 +253,10 @@ def cmd_udp(args: argparse.Namespace) -> int:
         if not (args.confirm_parked or args.dry_run):
             print("Error: udp p3 lifts the rig. Confirm actuators are parked and add --confirm-parked.", file=sys.stderr)
             return 2
-        try:
-            send_udp(args.host, args.port, g_pkt + b"P3\r", args.dry_run, args.bind_ip, args.iface)
-        except RuntimeError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 2
-        except OSError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 1
+        send_udp(args.host, args.port, g_pkt + b"P3\r", args.dry_run, args.bind_ip, args.iface)
         return 0
     if args.action == "p2":
-        try:
-            return send_udp_park(args)
-        except RuntimeError as exc:
-            print(f"Error: {exc}", file=sys.stderr)
-            return 2
+        return send_udp_park(args)
 
     if not (args.at_center or args.dry_run):
         print("Error: center/nudge jump a parked rig to mid-height. Lift with p3, wait 10 s, then add --at-center.", file=sys.stderr)
@@ -296,15 +285,7 @@ def cmd_udp(args: argparse.Namespace) -> int:
         print(f"[DRY-RUN STREAM {args.duration}s @ {interval_s*1000:.1f}ms] {frame!r}")
         return 0
 
-    try:
-        sock = _make_udp_socket(args.host, args.bind_ip, args.iface)
-    except RuntimeError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
-    except OSError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 1
-
+    sock = _make_udp_socket(args.host, args.bind_ip, args.iface)
     print(f"Streaming to {args.host}:{args.port} every {interval_s*1000:.1f} ms for {args.duration}s (Ctrl-C sends P2 park)...")
     end_t = time.monotonic() + args.duration
     rc = 0
@@ -403,11 +384,7 @@ def open_serial_or_dry(
         if keepalive:
             print(f"[DRY-RUN SERIAL {port} @ {baud}] {keepalive!r} every {KEEPALIVE_S * 1000:.0f} ms for {duration} s")
         return 0
-    try:
-        _check_no_hw_serial(port)
-    except RuntimeError as exc:
-        print(f"Error: {exc}", file=sys.stderr)
-        return 2
+    _check_no_hw_serial(port)
     try:
         import serial  # type: ignore
     except ImportError:
@@ -562,11 +539,15 @@ def main() -> int:
     p_sb.add_argument("--dry-run", action="store_true")
 
     args = ap.parse_args()
-    if args.mode == "udp":
-        return cmd_udp(args)
-    if args.mode == "serial-a":
-        return cmd_serial_a(args)
-    return cmd_serial_b(args)
+    command = {"udp": cmd_udp, "serial-a": cmd_serial_a, "serial-b": cmd_serial_b}[args.mode]
+    try:
+        return command(args)
+    except RuntimeError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
