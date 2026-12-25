@@ -3775,6 +3775,8 @@ class TestBoardIdentity(SimCase):
         r = self.rig
         self.w.udp()
         self.spoof_replies(*(["D1 T1010 0 0 0 0 0 0"] * 150))
+        r._drain_rx(r.link)
+        self.assertIsNone(r._read_rx(r.link))
         r.console("c8")
         self.assertEqual(r.link.verified_boards, set(BOARD_SERIALS))
 
