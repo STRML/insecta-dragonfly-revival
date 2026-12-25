@@ -213,6 +213,8 @@ class TestHardwareGuardChild(unittest.TestCase):
         self.assertIn("HARDWARE GUARD TRIPPED", res_pop.stderr)
 
     def test_child_udp_rig_test_broadcast_is_blocked(self) -> None:
+        env = hw_guard.child_env()
+        env["INSECTA_NO_HARDWARE"] = "0"
         res = subprocess.run(
             [
                 sys.executable,
@@ -220,24 +222,34 @@ class TestHardwareGuardChild(unittest.TestCase):
                 str(ROOT / "tools" / "udp_rig_test.py"),
                 "udp",
                 "p3",
+                "--confirm-parked",
                 "--host",
                 "255.255.255.255",
             ],
             capture_output=True,
             text=True,
             timeout=15,
-            env=hw_guard.child_env(),
+            env=env,
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("HARDWARE GUARD TRIPPED", res.stderr)
 
     def test_child_udp_rig_test_default_host_is_blocked(self) -> None:
+        env = hw_guard.child_env()
+        env["INSECTA_NO_HARDWARE"] = "0"
         res = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "tools" / "udp_rig_test.py"), "udp", "p3"],
+            [
+                sys.executable,
+                "-B",
+                str(ROOT / "tools" / "udp_rig_test.py"),
+                "udp",
+                "p3",
+                "--confirm-parked",
+            ],
             capture_output=True,
             text=True,
             timeout=15,
-            env=hw_guard.child_env(),
+            env=env,
         )
         self.assertNotEqual(res.returncode, 0)
         self.assertIn("HARDWARE GUARD TRIPPED", res.stderr)
