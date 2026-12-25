@@ -201,9 +201,10 @@ class TestHardwareGuardChild(unittest.TestCase):
             self.assertIn("HARDWARE GUARD TRIPPED", res.stderr)
 
     def test_child_blocks_os_open_and_legacy_subprocess(self) -> None:
-        res_open = self._run_child("import os; os.open('/dev/cu.usbmodem123', os.O_RDWR)")
-        self.assertNotEqual(res_open.returncode, 0)
-        self.assertIn("HARDWARE GUARD TRIPPED", res_open.stderr)
+        for dev in ("/dev/cu.usbmodem123", "//dev/cu.usbmodem123", "///dev/tty.usbserial1"):
+            res_open = self._run_child(f"import os; os.open({dev!r}, os.O_RDWR)")
+            self.assertNotEqual(res_open.returncode, 0, dev)
+            self.assertIn("HARDWARE GUARD TRIPPED", res_open.stderr, dev)
 
         res_pop = self._run_child(
             "import subprocess, pathlib; "

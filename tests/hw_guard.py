@@ -45,10 +45,10 @@ def _check_device_path(op: str, path: Any) -> None:
         text = os.fsdecode(os.fspath(path))
     except (TypeError, ValueError):
         return
-    candidates = [os.path.normpath(text)]
+    candidates = [re.sub(r"^/+", "/", os.path.normpath(text))]
     try:
         if os.path.islink(text):
-            candidates.append(os.path.realpath(text))
+            candidates.append(re.sub(r"^/+", "/", os.path.realpath(text)))
     except OSError:
         pass
     for cand in candidates:

@@ -48,7 +48,7 @@ KEEPALIVE_S = 0.05
 TRACK_B_MAX_TURNS = 34.0  # 34 turns * 15 mm = 510 mm hard safety ceiling
 MIN_INTERVAL_MS = 5.0
 MAX_INTERVAL_MS = 140.0  # charge_pump latches hold_zero at 150 ms silence
-HW_SERIAL_PREFIXES = ("/dev/cu.", "/dev/tty.usb")
+HW_SERIAL_PREFIXES = ("/dev/cu.", "/dev/tty.usb", "/dev/ttyACM", "/dev/ttyUSB")
 
 
 def _no_hardware() -> bool:
@@ -321,16 +321,11 @@ def _read_serial_bounded(ser, wait_s: float = 0.05, max_bytes: int = 4096) -> by
         if isinstance(waiting, int) and waiting > 0:
             chunk = ser.read(min(waiting, max_bytes - total))
         else:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.0:
-                if wait_s == 0.0:
-                    break
-                if chunks:
-                    break
-                # One final non-blocking poll when wait_s > 0
-                remaining = 0.0
+            remaining = max(0.0, deadline - time.monotonic())
+            if remaining == 0.0 and (wait_s == 0.0 or chunks):
+                break
             try:
-                readable, _, _ = select.select([ser.fileno()], [], [], max(0.0, remaining))
+                readable, _, _ = select.select([ser.fileno()], [], [], remaining)
             except (OSError, ValueError):
                 break
             if not readable:
@@ -340,9 +335,7 @@ def _read_serial_bounded(ser, wait_s: float = 0.05, max_bytes: int = 4096) -> by
             break
         chunks.append(chunk)
         total += len(chunk)
-        if wait_s == 0.0:
-            continue
-        if time.monotonic() >= deadline:
+        if wait_s > 0.0 and time.monotonic() >= deadline:
             break
     return b"".join(chunks)
 

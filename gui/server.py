@@ -55,14 +55,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from gui.kinematics import (  # noqa: E402, F401  (geometry names are re-exported for existing callers)
-    BASE_PTS,
+from gui.kinematics import (  # noqa: E402
     BASE_WORLD,
-    FULL_STROKE_MM,
-    HALF_STROKE_MM,
-    NOMINAL_LENGTH,
-    NOMINAL_Z,
-    PLAT_PTS,
     POSE_LIMITS,
     axes_to_lengths,
     compute_fk,
@@ -265,9 +259,18 @@ def parse_console_tactile(line: str) -> dict[str, Any]:
 
 
 def validate_bench_move(motor: Any, pos: Any, speed: Any) -> str:
-    # Firmware 0x0802169c: pos is 16-bit (0..65535), speed is motor RPM (capped <= 3000 RPM)
-    axis = _finite_int(motor, -1, 2, "motor")
-    if axis not in (0, 1):  # Clamping would move the wrong motor
+    if isinstance(motor, bool):
+        raise ValueError(f"motor must be 0 or 1, got {motor!r}")
+    try:
+        if isinstance(motor, (int, str)):
+            axis = int(motor)
+        elif isinstance(motor, float) and motor.is_integer():
+            axis = int(motor)
+        else:
+            axis = -1
+    except ValueError:
+        axis = -1
+    if axis not in (0, 1):
         raise ValueError(f"motor must be 0 or 1, got {motor!r}")
     return f"x {axis} {_finite_float(pos, 0.0, 40000.0, 'pos'):.1f} {_finite_float(speed, 100.0, 3000.0, 'speed'):.1f}"
 
@@ -313,7 +316,7 @@ def decode_proxy_packet(text: str) -> ProxyPacket:
 
 DRIVE_ID_DECODE = {0: 120, 1: 121, 2: 122, 3: 1, 4: 2, 5: 3, 6: 4, 7: 5, 8: 6}
 
-# T1001 field -> value on Sam's rig. drive_id is checked separately.
+# T1001 field -> expected value on this Dragonfly rig (drive_id checked separately).
 EXPECTED_CONFIG = {
     "pole_pairs": 4,
     "cpr": 4096,
@@ -401,7 +404,6 @@ def parse_insecta_reply(line: str) -> dict[str, Any] | None:
 class LinkSession:
     session_id: int
     transport: str  # sim | udp | cdc
-    label: str
     target_ip: str = ""
     nic_network: ipaddress.IPv4Network | None = None
     c8_sent: bool = False
@@ -469,8 +471,6 @@ class NewLink:
 @dataclass
 class ProxyRun:
     sock: socket.socket
-    port: int
-    bind_host: str
     allow_source_ip: str | None
     stop: threading.Event = field(default_factory=threading.Event)
     thread: threading.Thread | None = None
@@ -690,7 +690,7 @@ class RigController:
         # Physical height, per board. Simulation never touches any of this, and it outlives transport switches.
         self.startup_park_assumed = True  # Nobody has confirmed yet that the rig is down
         self.down_at: dict[Target, float] = dict.fromkeys(ALL_BOARDS, math.inf)  # inf = raised or unknown
-        self.crushed_by: dict[Target, set[int]] = {}  # Boards whose vel_limit P 1 or x overwrote, and over which sessions
+        self.crushed_by: dict[Target, set[int]] = {b: {0} for b in ALL_BOARDS}  # Session 0 = possible pre-restart crush
         self.lifted_by: dict[Target, int | None] = dict.fromkeys(ALL_BOARDS)
         self._descent_s = PARK_DESCENT_S
         self._stopped_at_u16 = [32767] * 6
@@ -818,7 +818,7 @@ class RigController:
     def _clear_crush(self, link: LinkSession, epoch: int) -> None:
         """G went out on this link: forget the crushes it is known to have undone."""
         with self.lock:
-            if self._stop_epoch != epoch or self.link is not link:
+            if self._stop_epoch != epoch or self.link is not link or self._clock() < self._last_p1_at + P1_DECAY_S:
                 return
             kept: dict[Target, set[int]] = {}
             for t, sessions in self.crushed_by.items():
@@ -1126,7 +1126,7 @@ class RigController:
     def _new_session(self, transport: str, label: str, **details: Any) -> LinkSession:
         self._last_session_id += 1
         self._link_labels[self._last_session_id] = label
-        return LinkSession(self._last_session_id, transport, label, **details)
+        return LinkSession(self._last_session_id, transport, **details)
 
     def configure_transport(self, mode: str, udp_ip: str | None = None, udp_port: int | None = None,
                             udp_bind_ip: str | None = None, cdc_port: str | None = None) -> dict[str, Any]:
@@ -1336,6 +1336,7 @@ class RigController:
             raise PermissionError("Blocked 'Confirm Rig Parked': a P2 descent is still running. Wait for it to finish.")
         self.down_at = dict.fromkeys(ALL_BOARDS, 0.0)
         self.startup_park_assumed = False
+        self.crushed_by = {t: s - {0} for t, s in self.crushed_by.items() if s - {0}}
         if self.transport != "sim":
             self.power_state = "PARKED"
         self.log_wire("SYS", "Operator confirmed the rig is parked")
@@ -1554,12 +1555,15 @@ class RigController:
 
     def _drain_rx(self, link: LinkSession) -> None:
         """Take in replies that arrived after their query gave up waiting, so the next query cannot mistake them for its own."""
-        for _ in range(64):
+        deadline = time.monotonic() + 0.025
+        for _ in range(4096):
             pending = self._read_rx(link)
             if pending is None:
                 return
             for line, source in pending:
                 self._handle_reply(link, line, source)
+            if time.monotonic() >= deadline:
+                return
 
     def _collect_replies(self, link: LinkSession, cmd: str, stop_epoch: int) -> list[str]:
         """Wait for replies in slices short enough to notice an E-STOP. The wait never holds _io_lock."""
@@ -1601,6 +1605,8 @@ class RigController:
                 self._record_for_board_locked(str(board), "serial", parsed)
                 return board
             if source is not None and not link.trusts_source(source):
+                if link.source_conflict:
+                    self._distrust_link_locked(link)
                 return None
             if parsed["type"] == "config_dump" and parsed["drive_id"] in ALL_BOARDS:
                 self._record_for_board_locked(str(parsed["drive_id"]), link.query_axis, parsed)
@@ -1687,6 +1693,9 @@ class RigController:
         with self.lock:
             link = self.link
             crushed = link.transport != "sim" and bool(self.crushed_by)
+            decaying_s = (self._last_p1_at + P1_DECAY_S - self._clock()) if crushed else 0.0
+        if decaying_s > 0.0:
+            self._sleep(decaying_s)
         # Flush once, on whichever frame goes first: flushing at P 2 would discard the G queued ahead of it.
         flush = link.transport == "cdc"
         if crushed:
@@ -1741,9 +1750,10 @@ class RigController:
         self._bench_move_until = 0.0
         if self.transport != "sim":
             self._stopped_at_u16 = self._estimated_axes_u16_locked()
-            self._forget_descents_locked()
-        if self.transport == "cdc":
-            self._mark_p1_locked()
+            if self.transport == "cdc":
+                self._mark_p1_locked()
+            else:
+                self._forget_descents_locked()
         self.power_state = "ESTOPPED"
         self._reset_pose_to_center()
 
@@ -2121,8 +2131,9 @@ class RigController:
                     self._refuse_if_stopped("Tactile", epoch)
                     staged = {**self.tactile, **updates}
                     live = self._tactile_reaches_rig_locked()
+                    tx_epoch = self._tx_epoch
                 if live:
-                    self._send_tactile(tactile_lines(staged), epoch)
+                    self._send_tactile(tactile_lines(staged), epoch, tx_epoch)
                 with self.lock:
                     self._refuse_if_stopped("Tactile", epoch)
                     self.tactile = staged
@@ -2130,11 +2141,11 @@ class RigController:
         finally:
             self.broadcast_state()
 
-    def _send_tactile(self, lines: list[str], epoch: int) -> None:
+    def _send_tactile(self, lines: list[str], epoch: int, tx_epoch: int) -> None:
         if self.transport == "udp":
-            sent = self.send_udp_batch(lines, quiet=False, require_epoch=self._tx_epoch)
+            sent = self.send_udp_batch(lines, quiet=False, require_epoch=tx_epoch)
         else:
-            sent = all(self.send_raw(ln, require_stop_epoch=epoch)[0] for ln in lines)
+            sent = all(self.send_raw(ln, require_epoch=tx_epoch, require_stop_epoch=epoch)[0] for ln in lines)
         if not sent:
             self._refuse_if_stopped("Tactile", epoch)
             raise RuntimeError("Tactile TX failed. Check the link.")
@@ -2195,6 +2206,7 @@ class RigController:
                 self.require_bench_mode_if_hw(line)
             replies = self._send_console_line(tactile_lines(updates)[0], epoch)
             with self.lock:
+                self._refuse_if_stopped(line, epoch)
                 self.tactile = {**self.tactile, **updates}
         return replies
 
@@ -2205,13 +2217,12 @@ class RigController:
             raise PermissionError("Use the topbar Power buttons instead of raw 'P' commands so power state & lockout stay synced.")
         if lead == "A":
             raise PermissionError("Blocked raw 'A' command in console (bypasses power-state, slew-rate, and travel guards). Use Pose/Axis sliders.")
-        # C 1 and C 2 rewrite config, C 3 calibrates at 36A, C 4 rewrites the travel limit, C 5 saves it all
         if re.match(r"C\s*[1-6]\b", line):
             raise PermissionError("Blocked raw 'C 1'..'C 6': they rewrite board config or start calibration. Use tools/track_a_configure.py.")
-        if lead == "X" and self.transport == "udp":
+        if line[0] == "x" and self.transport == "udp":
             raise PermissionError("Blocked raw 'x' over UDP: broadcast 'x' would affect 3 boards at once!")
-        if lead in "XG":
-            self.require_rig_down_if_hw(f"Raw '{lead}'")
+        if line[0] in ("x", "G"):
+            self.require_rig_down_if_hw(f"Raw '{line[0]}'")
 
     # -- Background Loop --
 
@@ -2361,7 +2372,7 @@ class RigController:
                 self.log_wire("ERR", f"FlyPT proxy bind {host}:{port} failed: {exc}")
                 raise RuntimeError(f"FlyPT proxy bind {host}:{port} failed: {exc}") from exc
             sock.setblocking(False)
-            run = ProxyRun(sock, port, host, allowed)
+            run = ProxyRun(sock, allowed)
             run.thread = threading.Thread(target=self._serve_proxy, args=(run,), daemon=True)
             with self.lock:
                 if self._proxy_gen != gen:

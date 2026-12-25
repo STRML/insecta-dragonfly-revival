@@ -832,9 +832,10 @@ class TestSecurityAndProtocolHardening(unittest.TestCase):
         p2s = [ln for _, ln in self.h.udp.lines() if ln == "P2"]
         self.assertEqual(len(p2s), 3)
 
-        # Stale token on Lift MUST still be 403!
-        st, _ = self.h.post("/api/power", {"action": "lift"}, include_token=False)
+        # Stale token on Lift MUST still be 403 due to missing session token (not rig state)!
+        st, body = self.h.post("/api/power", {"action": "lift"}, include_token=False)
         self.assertEqual(st, 403)
+        self.assertIn("token", str(body.get("error", "")).lower())
 
         # Stale token on E-STOP with bad Origin / cross-site / text/plain MUST still fail!
         st, _ = self.h.post("/api/power", {"action": "estop"}, include_token=False, headers={"Origin": "http://evil.com"})
@@ -3237,7 +3238,10 @@ class TestOperatorSessions(SimCase):
 
 class TestHeightContracts(SimCase):
     def test_starts_fail_closed(self) -> None:
-        self.assertEqual(self.height_state(), (UNKNOWN, True, {}, dict.fromkeys(BOARD_SERIALS)))
+        self.assertEqual(
+            self.height_state(),
+            (UNKNOWN, True, {b: {0} for b in BOARD_SERIALS}, dict.fromkeys(BOARD_SERIALS)),
+        )
         s = self.rig.get_snapshot()
         self.assertEqual((s["startup_park_assumed"], s["live_rig_down"], s["rig_down_remaining_s"], s["descent_timer_active"]),
                          (True, False, None, False))
@@ -3259,7 +3263,7 @@ class TestHeightContracts(SimCase):
         self.refuses(PermissionError, r.bench_move, 0, 100, 500)
         self.w.lines(clear=True)
         r.power_command("park")
-        self.assertEqual(self.w.lines(), ["P 2"] * 3)
+        self.assertEqual(self.w.lines(), ["G 0 100 40 50 50 0 60", "P 2", "P 2", "P 2"])
 
     def test_lift_marks_every_board_raised_before_p3_leaves(self) -> None:
         r, seen = self.rig, []
@@ -3579,6 +3583,74 @@ class TestCrushTracking(SimCase):
         r.bench_move(0, 200, 1000)
         self.assertEqual(r.crushed_by, {120: {r.link.session_id}})
 
+    def test_restart_after_pre_restart_crush_restores_vel_limit_before_park(self) -> None:
+        """A freshly restarted controller must assume boards may have crushed vel_limit until c8+G or confirm_parked."""
+        # Simulate boards left lifted and crushed by a prior server process before restart
+        for b in self.w.cluster.boards.values():
+            b.feed(b"G 0 100 40 50 50 0 100\rP 3\r")
+        self.w.run(10.0)
+        for b in self.w.cluster.boards.values():
+            b.feed(b"P 1\r")
+        self.w.run(0.2)
+        self.assertLess(self.w.cluster.boards[120].axes[0].vel_limit, 2000.0)
+        r = self.rig
+        self.w.udp()
+        r.console("c8")
+        r.power_command("park")
+        self.w.run(12.0)
+        self.assertTrue(r.live_rig_down)
+        self.assertEqual(r.crushed_by, {})
+        self.assertTrue(all(p <= 250.0 for p in self.w.cluster.all_positions().values()))
+        r.set_safety(armed=True)
+        r.power_command("lift")
+        self.w.run(10.5)
+        self.assertEqual([v for v in self.w.cluster.violations() if v.kind == "runaway_up_violation"], [])
+
+    def test_g_within_p1_decay_window_does_not_clear_crush(self) -> None:
+        r = self.rig
+        self.w.cdc()
+        self.w.ready()
+        self.w.lift()
+        r.power_command("pause")
+        self.w.run(0.01)  # Still inside 57.6 ms P 1 decay window
+        r._send_tuning()
+        self.assertIn(120, r.crushed_by)
+        self.w.run(0.08)  # Past P1_DECAY_S
+        r._send_tuning()
+        self.assertEqual(r.crushed_by, {})
+
+    def test_estop_preempts_tactile_tx_and_console_tactile_mutation(self) -> None:
+        r = self.rig
+        self.w.udp()
+        self.w.ready()
+        self.w.lift()
+        self.w.lines(clear=True)
+        real_send = r.send_udp_batch
+
+        def estop_before_tactile(lines: list[str], **kw: Any) -> bool:
+            r.power_command("estop")
+            return real_send(lines, **kw)
+
+        with mock.patch.object(r, "send_udp_batch", side_effect=estop_before_tactile):
+            self.refuses(PermissionError, r.apply_tactile, {"rpm": 6000})
+        self.assertEqual(r.tactile["rpm"], 0)
+        self.assertFalse(any(ln.startswith("T 48") for ln in self.w.lines()))
+
+        self.w.run(12.0)
+        self.w.cdc()
+        self.w.ready()
+        r.set_safety(detached_bench_mode=True)
+        real_console_send = r._send_console_line
+
+        def estop_after_console_send(line: str, epoch: int) -> list[str]:
+            replies = real_console_send(line, epoch)
+            r.power_command("estop")
+            return replies
+
+        with mock.patch.object(r, "_send_console_line", side_effect=estop_after_console_send):
+            self.refuses(PermissionError, r.console, "T 48 9000")
+        self.assertEqual(r.tactile["rpm"], 0)
+
 
 class _SpoofedSocket:
     """The rig's UDP socket, except that every reply seems to come from another host."""
@@ -3648,19 +3720,19 @@ class TestBoardIdentity(SimCase):
 
     def test_who_may_answer_a_c8(self) -> None:
         lan = ipaddress.IPv4Network("192.168.1.0/24")
-        direct = server.LinkSession(9, "udp", "x", target_ip="192.168.1.7")
+        direct = server.LinkSession(9, "udp", target_ip="192.168.1.7")
         self.assertFalse(self.note(direct, 120, "192.168.1.7"), "c8 was never sent")
         direct.c8_sent = True
         self.assertFalse(self.note(direct, 120, "192.168.1.8"))
         self.assertTrue(self.note(direct, 120, "192.168.1.7"))
         for target in ("255.255.255.255", "192.168.1.255"):
-            link = server.LinkSession(9, "udp", "x", target_ip=target, nic_network=lan, c8_sent=True)
+            link = server.LinkSession(9, "udp", target_ip=target, nic_network=lan, c8_sent=True)
             self.assertFalse(self.note(link, 120, "10.0.0.7"), "off subnet")
             self.assertTrue(self.note(link, 120, "192.168.1.7") and self.note(link, 121, "192.168.1.7"))
             self.assertFalse(self.note(link, 122, "192.168.1.9"), "a second host answered")
             self.assertEqual(link.verified_boards, set())
             self.assertFalse(self.note(link, 122, "192.168.1.7"), "the link stays distrusted")
-        blind = server.LinkSession(9, "udp", "x", target_ip="255.255.255.255", c8_sent=True)
+        blind = server.LinkSession(9, "udp", target_ip="255.255.255.255", c8_sent=True)
         self.assertFalse(self.note(blind, 120, "192.168.1.7"), "unknown subnet")
 
     def test_late_replies_are_filed_under_their_board(self) -> None:
@@ -4210,7 +4282,7 @@ class TestFlyptProxyContracts(SimCase):
         r.set_safety(armed=True)
         r.power_state = "PARKED"
         self.start(forward=True)
-        self.assertEqual(self.feed(b"P 2\r"), ["P2"] * 3)
+        self.assertEqual(self.feed(b"P 2\r"), [LIFT_G, "P2", "P2", "P2"])
         r.stop_proxy()
         r.set_safety(armed=False)
         self.w.ready()

@@ -86,6 +86,19 @@ def strip_meta(data: dict) -> dict:
     return out
 
 
+def _find_non_config_leaf(data: dict, parts: tuple[str, ...] = ()) -> str | None:
+    """Return the first leaf path that does not live under a .config subtree, or None if all are config leaves."""
+    for k, v in data.items():
+        cur = (*parts, str(k))
+        if isinstance(v, dict):
+            bad = _find_non_config_leaf(v, cur)
+            if bad is not None:
+                return bad
+        elif "config" not in cur[:-1]:
+            return ".".join(cur)
+    return None
+
+
 def _get_nested(data: dict, keys: tuple[str, ...]):
     cur = data
     for k in keys:
@@ -184,6 +197,9 @@ def validate_config(raw: dict, board: str, path: Path) -> tuple[dict | None, str
             return None, f"ERROR: {path} _insecta_meta.board={meta_board!r}, expected {board!r}!"
 
     clean = strip_meta(raw)
+    bad_leaf = _find_non_config_leaf(clean)
+    if bad_leaf is not None:
+        return None, f"ERROR: {path} writes non-config runtime attribute {bad_leaf!r}; only .config subtrees are allowed."
     want_id = EXPECTED_DRIVE_IDS[board]
     ids = []
     for ax_name in ("axis0", "axis1"):

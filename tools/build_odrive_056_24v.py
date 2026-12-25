@@ -371,8 +371,8 @@ def _publish_atomic(staged_files: list[tuple[Path, Path]]) -> None:
                 delete=False,
             ) as tf:
                 tmp_dst = Path(tf.name)
-            shutil.copy2(src, tmp_dst)
             pending.append((tmp_dst, dst))
+            shutil.copy2(src, tmp_dst)
         for tmp_dst, dst in pending:
             tmp_dst.replace(dst)
         pending.clear()
@@ -531,7 +531,7 @@ def main() -> int:
             (bin_stage, bin_out),
             (map_stage, map_out),
         ])
-        print(f"\nSUCCESS! Track B v3.6-24V firmware built:")
+        print("\nSUCCESS! Track B v3.6-24V firmware built:")
         print(f"  ELF: {elf_out}")
         print(f"  HEX: {hex_out} ({hex_out.stat().st_size} bytes)")
         print(f"  BIN: {bin_out} ({bin_out.stat().st_size} bytes)")

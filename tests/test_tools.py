@@ -489,7 +489,12 @@ class TestTrackAConfigure(TempDirTest):
             bad += [(f"{axis}.controller.config.drive_id", 121), (f"{axis}.motor.config.pole_pairs", 7),
                     (f"{axis}.encoder.config.cpr", 8192), (f"{axis}.controller.config.trav_upper_lim", 140001.0),
                     (f"{axis}.controller.config.trav_upper_lim", -1.0)]
-        bad += [("_insecta_meta.board", "56"), ("_insecta_meta.schema_version", 2)]
+        bad += [
+            ("_insecta_meta.board", "56"),
+            ("_insecta_meta.schema_version", 2),
+            ("axis0.requested_state", 8),
+            ("axis1.controller.pos_setpoint", 10000.0),
+        ]
         for path, value in bad:
             with self.subTest(path=path, value=value):
                 res, calls = self.run_cfg("--config", str(self.write_config(with_value(good, path, value))), "--save", "--force")
@@ -1093,6 +1098,11 @@ class TestBuildOdrive056(TempDirTest):
         ]
         with self.toolchain():
             builder.verify_24v_elf(elf)
+        committed_bin = ROOT / "build/odrive-0.5.6-24v/ODriveFirmware_v3.6-24V-0.5.6-dragonfly.bin"
+        if committed_bin.exists():
+            raw_bin = committed_bin.read_bytes()
+            for marker in (b"trav_upper_lim", b"trav_lower_lim", b"invalid position"):
+                self.assertIn(marker, raw_bin, f"committed Track B firmware missing {marker!r}")
         for change, reason in faults:
             with self.subTest(reason=reason), self.toolchain(**change), self.assertRaisesRegex(RuntimeError, re.escape(reason)):
                 builder.verify_24v_elf(elf)
