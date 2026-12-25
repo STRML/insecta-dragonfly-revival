@@ -1,4 +1,5 @@
 :root {
+  color-scheme: dark;
   --bg: #0a0b0e;
   --surface: #12151a;
   --surface-2: #181c23;
@@ -61,13 +62,18 @@ button, input, select {
   box-shadow: 0 20px 60px rgba(0,0,0,0.75);
 }
 .estop-fail-inner h2 { margin: 0 0 10px; color: #ff8a88; font-size: 20px; letter-spacing: 0.04em; }
-.estop-fail-inner p { margin: 0 0 18px; font-size: 14px; color: #fff; }
+.estop-fail-inner p { margin: 0 0 14px; font-size: 14px; color: #fff; overflow-wrap: anywhere; }
+.estop-fail-inner .estop-fail-action { font-size: 17px; font-weight: 800; }
+.estop-fail-buttons { justify-content: center; }
 
 /* Header / Top Safety Bar */
-.topbar {
+.safety-stack {
   position: sticky;
   top: 0;
-  z-index: 40;
+  z-index: 90;
+  background: var(--bg);
+}
+.topbar {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -82,9 +88,9 @@ button, input, select {
   display: flex;
   align-items: center;
   gap: 10px;
-  white-space: nowrap;
 }
 .brand-mark {
+  flex-shrink: 0;
   width: 26px;
   height: 26px;
   border-radius: 4px;
@@ -128,10 +134,15 @@ button, input, select {
   border: 1px solid var(--border);
   color: var(--muted);
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+  min-width: 13ch;
+  max-width: 100%;
 }
+.pill-power { min-width: 27ch; }
 .pill-btn { cursor: pointer; }
 .pill-btn:hover { border-color: #60a5fa; filter: brightness(1.15); }
 .pill .dot {
+  flex-shrink: 0;
   width: 7px;
   height: 7px;
   border-radius: 50%;
@@ -151,7 +162,7 @@ button, input, select {
 }
 .pill.armed .dot { background: var(--red-hi); }
 
-.warnings-bar {
+.warnings-bar, .alert-bar {
   display: none;
   padding: 7px 16px;
   background: rgba(245, 158, 11, 0.14);
@@ -160,10 +171,43 @@ button, input, select {
   font-family: var(--mono);
   font-size: 11px;
 }
-.warnings-bar.active { display: block; }
+.warnings-bar.active { display: block; max-height: 20vh; overflow-y: auto; }
+.alert-bar.active { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.alert-danger {
+  background: #7f1212;
+  border-bottom-color: var(--red-hi);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 700;
+}
+.alert-warn > :first-child { flex: 1 1 320px; }
+.height-remaining { font-variant-numeric: tabular-nums; }
+.telemetry-stale .viewport-wrap, .telemetry-stale .axes-grid { filter: grayscale(1); opacity: 0.45; }
+
+.toasts {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 95;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: min(420px, calc(100vw - 32px));
+  pointer-events: none;
+}
+.toast {
+  padding: 8px 11px;
+  border: 1px solid rgba(229, 57, 53, 0.6);
+  border-radius: var(--radius);
+  background: #1d1012;
+  color: #ffb4b2;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
 
 .power-controls {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
 }
@@ -251,7 +295,7 @@ button, input, select {
   height: 96px;
 }
 @media (max-width: 1040px) {
-  .layout { grid-template-columns: 1fr; gap: 12px; }
+  .layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
   .h-split-handle { display: none; }
 }
 
@@ -279,7 +323,6 @@ button, input, select {
   letter-spacing: 0.06em;
   color: #cbd2df;
 }
-.panel-body { padding: 12px; }
 
 /* Resizable 3D Canvas Viewport */
 .viewport-wrap {
@@ -294,8 +337,9 @@ button, input, select {
   width: 100%;
   height: 100%;
   cursor: grab;
+  touch-action: none;
 }
-#hexCanvas:active { cursor: grabbing; }
+#hexCanvas.dragging { cursor: grabbing; }
 .v-resize-handle {
   height: 10px;
   background: var(--surface-2);
@@ -323,8 +367,10 @@ button, input, select {
   position: absolute;
   top: 10px;
   left: 12px;
+  right: 12px;
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
   gap: 4px;
   pointer-events: none;
   font-family: var(--mono);
@@ -335,8 +381,10 @@ button, input, select {
   position: absolute;
   bottom: 10px;
   left: 12px;
+  right: 12px;
   display: flex;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 2px 12px;
   font-family: var(--mono);
   font-size: 11px;
   color: var(--muted);
@@ -351,16 +399,11 @@ button, input, select {
   vertical-align: middle;
 }
 .clamp-banner {
-  position: absolute;
-  top: 10px;
-  right: 12px;
   padding: 4px 8px;
   border-radius: 4px;
   background: rgba(245, 158, 11, 0.2);
   border: 1px solid var(--amber);
   color: #fde68a;
-  font-family: var(--mono);
-  font-size: 11px;
   font-weight: 700;
   display: none;
 }
@@ -533,6 +576,7 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus {
   outline: none;
   border-color: #60a5fa;
 }
+input:disabled, select:disabled { opacity: 0.5; cursor: not-allowed; }
 .bench-locked { opacity: 0.45; }
 
 .row-inline {
@@ -552,6 +596,10 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus {
   gap: 4px;
 }
 .field label { font-size: 11px; color: var(--muted); }
+.field select, .field input { width: 100%; min-width: 0; }
+.allow-source { display: none; }
+.allow-source.active { display: flex; }
+@media (max-width: 640px) { .field-grid { grid-template-columns: minmax(0, 1fr); } }
 
 /* Calibration Spin Monitor */
 .spin-gauge {
@@ -565,6 +613,11 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus {
   padding: 12px;
   margin-top: 10px;
 }
+#spinDial { width: 130px; height: 130px; }
+@media (max-width: 640px) {
+  .spin-gauge { grid-template-columns: minmax(0, 1fr); }
+  #spinDial { justify-self: center; }
+}
 .spin-metrics {
   display: grid;
   grid-template-columns: repeat(2, 1fr);
@@ -577,7 +630,11 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus {
   padding: 7px 9px;
 }
 .metric-box .k { font-size: 10px; color: var(--muted); text-transform: uppercase; font-family: var(--mono); }
-.metric-box .v { font-size: 16px; font-weight: 700; font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.metric-box .v { font-size: 14px; font-weight: 700; font-family: var(--mono); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.px-stats { font-family: var(--mono); font-size: 11px; white-space: pre-line; overflow-wrap: anywhere; }
+.status-line { margin: 6px 0; font-family: var(--mono); font-size: 11px; color: var(--muted); overflow-wrap: anywhere; }
+.status-line.bad { color: #ff8a88; }
+.status-line.good { color: var(--green); }
 
 .safety-box {
   background: rgba(245, 158, 11, 0.08);
@@ -623,6 +680,7 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus {
   font-size: 11px;
   line-height: 1.5;
 }
+.console-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .log-line { display: flex; gap: 8px; }
 .log-ts { color: #556070; flex-shrink: 0; }
 .log-dir { font-weight: 700; width: 28px; flex-shrink: 0; }
@@ -639,6 +697,7 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus {
   display: none;
   place-items: center;
   z-index: 80;
+  overflow-y: auto;
 }
 .modal-backdrop.open { display: grid; }
 .modal {
@@ -671,4 +730,14 @@ input[type="text"]:focus, input[type="number"]:focus, select:focus {
   font-size: 11px;
   color: var(--muted);
   padding: 0 16px 14px;
+}
+
+@media (max-width: 640px) {
+  .topbar { padding: 6px 10px; gap: 6px; }
+  .brand, .estop-spacer, #btnConfirmParked:disabled { display: none; }
+  .power-controls { width: 100%; order: -1; }
+  .warnings-bar.active { max-height: 12vh; }
+  .btn-estop { order: -1; flex: 1 0 100%; padding: 11px 14px; }
+  .pill, .pill-power { min-width: 0; }
+  .pill > span:last-child { overflow: hidden; text-overflow: ellipsis; }
 }
