@@ -49,6 +49,7 @@ CALIBRATION_FIELDS = (
     ("encoder", "config", "offset_float"),
 )
 
+FLOAT32_MAX = 3.4028234663852886e38
 MISSING = object()
 
 
@@ -100,6 +101,14 @@ def _is_finite_number(val) -> bool:
 
 def float32(val: float) -> float:
     return struct.unpack("<f", struct.pack("<f", val))[0]
+
+
+def parse_number(text: str) -> int | float:
+    """Python's json accepts Infinity, NaN and 1e999. An infinite vel_limit must never reach flash."""
+    val = float(text)
+    if not abs(val) <= FLOAT32_MAX:
+        raise ValueError(f"{text} is not a finite float32")
+    return int(text) if text.lstrip("-").isdigit() else val
 
 
 def same_value(want, got) -> bool:
@@ -319,8 +328,10 @@ def main() -> int:
     wanted: dict = {}
     if args.config:
         try:
-            raw_cfg = json.loads(args.config.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            raw_cfg = json.loads(
+                args.config.read_text(encoding="utf-8"), parse_int=parse_number, parse_float=parse_number, parse_constant=parse_number
+            )
+        except (OSError, ValueError) as exc:
             print(f"ERROR: could not read JSON config {args.config}: {exc}")
             return 2
         clean_cfg, err = validate_config(raw_cfg, args.board, args.config)

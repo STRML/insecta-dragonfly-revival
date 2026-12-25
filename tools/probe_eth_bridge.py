@@ -159,7 +159,11 @@ def main() -> int:
             print("  No reply to 'c8\\r' on UDP 20108.")
 
     if args.iface:
-        arp = subprocess.run(["arp", "-a", "-i", args.iface], capture_output=True, text=True)
+        try:
+            arp = subprocess.run(["arp", "-a", "-i", args.iface], capture_output=True, text=True)
+        except OSError as exc:
+            print(f"  [warn] arp table unavailable: {exc}", file=sys.stderr)
+            return 0
         if arp.returncode != 0:
             print(f"  [warn] arp -a -i {args.iface} exited {arp.returncode}: {arp.stderr.strip()}", file=sys.stderr)
         else:
