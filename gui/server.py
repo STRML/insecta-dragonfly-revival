@@ -410,6 +410,7 @@ class LinkSession:
     verified_boards: set[int] = field(default_factory=set)
     reply_source_ip: str | None = None
     source_conflict: bool = False
+    conflict_logged: bool = False
     query_axis: str | None = None  # Axis of the last C 7 / C 8, which T1001 replies do not repeat
     rx_tail: bytes = b""
 
@@ -851,7 +852,9 @@ class RigController:
             if now < self.down_at[t] and self.lifted_by.get(t) != link.session_id:
                 self.down_at[t] = math.inf
         link.verified_boards.clear()
-        self.log_wire("ERR", "c8 replies came from more than one IP. No board counts as verified on this link.")
+        if not link.conflict_logged:
+            link.conflict_logged = True
+            self.log_wire("ERR", "c8 replies came from more than one IP. No board counts as verified on this link.")
 
     def _adopt_cdc_board_locked(self, link: LinkSession, board: int) -> None:
         """Move what was recorded for the unidentified USB board over to its real drive_id."""

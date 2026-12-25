@@ -3593,6 +3593,8 @@ class TestCrushTracking(SimCase):
             b.feed(b"P 1\r")
         self.w.run(0.2)
         self.assertLess(self.w.cluster.boards[120].axes[0].vel_limit, 2000.0)
+        for bid in self.w._taken_in:
+            self.w._taken_in[bid] = self.w._expected[bid]
         r = self.rig
         self.w.udp()
         r.console("c8")
@@ -3615,30 +3617,52 @@ class TestCrushTracking(SimCase):
         self.w.run(0.01)  # Still inside 57.6 ms P 1 decay window
         r._send_tuning()
         self.assertIn(120, r.crushed_by)
-        self.w.run(0.08)  # Past P1_DECAY_S
-        r._send_tuning()
+        # Parking immediately inside the P 1 decay window waits out P1_DECAY_S, restores vel_limit, and finishes in 11.5 s
+        r.power_command("park")
         self.assertEqual(r.crushed_by, {})
+        self.w.run(12.0)
+        self.assertTrue(r.live_rig_down)
 
     def test_estop_preempts_tactile_tx_and_console_tactile_mutation(self) -> None:
         r = self.rig
+        real_tactile_lines = server.tactile_lines
+
+        def estop_before_send_tactile(tactile: dict[str, Any]) -> list[str]:
+            lines = real_tactile_lines(tactile)
+            r.power_command("estop")
+            return lines
+
+        # UDP: E-STOP lands after apply_tactile releases self.lock and before _send_tactile runs
         self.w.udp()
         self.w.ready()
         self.w.lift()
         self.w.lines(clear=True)
-        real_send = r.send_udp_batch
-
-        def estop_before_tactile(lines: list[str], **kw: Any) -> bool:
-            r.power_command("estop")
-            return real_send(lines, **kw)
-
-        with mock.patch.object(r, "send_udp_batch", side_effect=estop_before_tactile):
+        with mock.patch.object(server, "tactile_lines", side_effect=estop_before_send_tactile):
             self.refuses(PermissionError, r.apply_tactile, {"rpm": 6000})
         self.assertEqual(r.tactile["rpm"], 0)
         self.assertFalse(any(ln.startswith("T 48") for ln in self.w.lines()))
 
+        # CDC: same gap with Disarm bumping _tx_epoch (not _stop_epoch)
         self.w.run(12.0)
         self.w.cdc()
         self.w.ready()
+        self.w.lift()
+        self.w.lines(clear=True)
+
+        def disarm_before_send_tactile(tactile: dict[str, Any]) -> list[str]:
+            lines = real_tactile_lines(tactile)
+            with r.lock:
+                r._tx_epoch += 1
+            return lines
+
+        with mock.patch.object(server, "tactile_lines", side_effect=disarm_before_send_tactile):
+            self.refuses(RuntimeError, r.apply_tactile, {"rpm": 6000})
+        self.assertEqual(r.tactile["rpm"], 0)
+        self.assertFalse(any(ln.startswith("T 48") for ln in self.w.lines()))
+
+        # Console tactile: E-STOP lands after TX before self.tactile assignment
+        r.power_command("park")
+        self.w.run(12.0)
         r.set_safety(detached_bench_mode=True)
         real_console_send = r._send_console_line
 
@@ -3746,6 +3770,29 @@ class TestBoardIdentity(SimCase):
         self.assertEqual(boards["121"]["serial"]["serial_dec"], BOARD_SERIALS[121])
         self.assertEqual(boards["122"]["1"]["config_dump"]["drive_id"], 122)
         self.assertEqual((r.last_parsed["status"]["ibus_total_a"], r.last_parsed["status"]["iq_a"]), (None, None))
+
+    def test_large_rx_backlog_drains_before_c8(self) -> None:
+        r = self.rig
+        self.w.udp()
+        self.spoof_replies(*(["D1 T1010 0 0 0 0 0 0"] * 150))
+        r.console("c8")
+        self.assertEqual(r.link.verified_boards, set(BOARD_SERIALS))
+
+    def test_non_serial_reply_from_second_host_distrusts_broadcast_link_once(self) -> None:
+        r = self.rig
+        self.w.udp()
+        lan = ipaddress.IPv4Network("192.168.1.0/24")
+        link = server.LinkSession(9, "udp", target_ip="255.255.255.255", nic_network=lan, c8_sent=True)
+        with r.lock:
+            r.link = link
+            self.assertTrue(r._note_board_serial(link, BOARD_SERIALS[120], "192.168.1.7"))
+            r.down_at[120] = self.w.clock() + 10.0
+        r._handle_reply(link, config_reply(120), "192.168.1.9")
+        r._handle_reply(link, config_reply(120), "192.168.1.9")
+        self.assertEqual(link.verified_boards, set())
+        self.assertEqual(r.down_at[120], math.inf)
+        errs = [e for e in r.wire_log if e["dir"] == "ERR" and "more than one IP" in e["data"]]
+        self.assertEqual(len(errs), 1)
 
     def test_all_three_boards_are_heard_and_filed(self) -> None:
         r = self.rig
