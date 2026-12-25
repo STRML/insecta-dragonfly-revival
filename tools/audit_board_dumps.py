@@ -5,7 +5,7 @@ Audit & compare raw 1 MB STM32F405 ODrive flash dumps (Phase 0).
 Features:
   1. Extracts firmware version, UART4 baud rate, and hardcoded 64-bit serial lock (0x0219a0).
   2. Byte-diffs code region (0x000000..0x02d5ff) against a reference dump to verify
-     whether the ONLY difference between boards is the 8-byte serial literal.
+     whether only the 8-byte serial literal and/or 0x02181a unlock branch differ.
   3. Decodes the latest Sector 10 (0x0c0000) / Sector 11 (0x0e0000) NVM config record
      (drive_id, trav_upper_lim, vel_limit, encoder offsets, motor R/L, current limits).
 
@@ -19,6 +19,7 @@ import hashlib
 import json
 import struct
 import sys
+import tempfile
 from pathlib import Path
 
 CODE_SIZE = 0x02D600
@@ -29,18 +30,15 @@ BRAKE_RES_047 = struct.pack("<f", 0.47)
 
 
 def decode_nvm_record(sec: bytes, start: int) -> dict:
-    buf = sec[start : start + 0x334]
-    if len(buf) < 0x330:
+    if start < 0 or start + 0x330 > len(sec):
         return {"error": "truncated NVM record"}
+    buf = sec[start : start + 0x334]
 
     enable_uart, enable_i2c, enable_ascii_usb = buf[0], buf[1], buf[2]
     brake_res, uv_trip, ov_trip = struct.unpack_from("<fff", buf, 0x04)
 
     def read_encoder(off: int) -> dict:
-        mode, use_idx, pre_cal, zero_idx = buf[off], buf[off + 1], buf[off + 2], buf[off + 3]
-        idx_speed, cpr = struct.unpack_from("<fI", buf, off + 4)
-        # Note: offset at +0x10 (int32), offset_float at +0x14 (float)
-        # Verify alignment by checking cpr (4096) at +0x0c
+        mode, use_idx, pre_cal = buf[off], buf[off + 1], buf[off + 2]
         idx_speed = struct.unpack_from("<f", buf, off + 0x04)[0]
         cpr = struct.unpack_from("<I", buf, off + 0x0C)[0]
         offset = struct.unpack_from("<i", buf, off + 0x10)[0]
@@ -62,6 +60,7 @@ def decode_nvm_record(sec: bytes, start: int) -> dict:
     def read_controller(off: int) -> dict:
         control_mode, drive_id = buf[off], buf[off + 1]
         vals = struct.unpack_from("<23f", buf, off + 0x04)
+        # Disassembly-verified Controller::Config_t bool offsets (+0x61 is unused/pad)
         b_flags = buf[off + 0x60 : off + 0x66]
         return {
             "control_mode": control_mode,
@@ -88,10 +87,10 @@ def decode_nvm_record(sec: bytes, start: int) -> dict:
             "pitch": vals[20],
             "stroke": vals[21],
             "turns": vals[22],
-            "setpoints_in_cpr": bool(b_flags[0]),
-            "deadstop_calibrate": bool(b_flags[1]),
-            "duty_cycle_limiter": bool(b_flags[2]),
-            "charge_pump_enable": bool(b_flags[3]),
+            "deadstop_calibrate": bool(b_flags[0]),
+            "charge_pump_enable": bool(b_flags[2]),
+            "duty_cycle_limiter": bool(b_flags[3]),
+            "setpoints_in_cpr": bool(b_flags[4]),
             "enable_current_vel_limit": bool(b_flags[5]),
         }
 
@@ -143,12 +142,12 @@ def decode_nvm_record(sec: bytes, start: int) -> dict:
 
 def inspect_dump(path: Path) -> dict:
     data = path.read_bytes()
-    info = {
+    info: dict = {
         "file": str(path),
         "size": len(data),
         "sha256": hashlib.sha256(data).hexdigest(),
-        "msp": f"0x{struct.unpack_from('<I', data, 0)[0]:08x}",
-        "reset_handler": f"0x{struct.unpack_from('<I', data, 4)[0]:08x}",
+        "msp": f"0x{struct.unpack_from('<I', data, 0)[0]:08x}" if len(data) >= 4 else "<truncated>",
+        "reset_handler": f"0x{struct.unpack_from('<I', data, 4)[0]:08x}" if len(data) >= 8 else "<truncated>",
     }
 
     if len(data) >= CODE_SIZE:
@@ -167,7 +166,7 @@ def inspect_dump(path: Path) -> dict:
         nvm = {}
         for sec_name, base in [("sector10", 0x0C1000), ("sector11", 0x0E1000)]:
             sec = data[base : base + 0x1F000]
-            hits = [i for i in range(len(sec) - 4) if sec[i : i + 4] == BRAKE_RES_047]
+            hits = [i for i in range(4, len(sec) - 4) if sec[i : i + 4] == BRAKE_RES_047]
             if hits:
                 last_start = hits[-1] - 4
                 nvm[sec_name] = {
@@ -190,16 +189,55 @@ def diff_code(ref_path: Path, other_path: Path) -> bool:
     diffs = [(i, a[i], b[i]) for i in range(CODE_SIZE) if a[i] != b[i]]
     print(f"\n=== CODE DIFF: {ref_path.name} vs {other_path.name} ({len(diffs)} differing bytes) ===")
     non_serial = [d for d in diffs if not (SERIAL_LIT_OFF <= d[0] < SERIAL_LIT_OFF + 8)]
+    non_unlock = [d for d in diffs if not (LOCK_BRANCH_OFF <= d[0] < LOCK_BRANCH_OFF + 2)]
+    non_serial_or_unlock = [
+        d
+        for d in diffs
+        if not (SERIAL_LIT_OFF <= d[0] < SERIAL_LIT_OFF + 8)
+        and not (LOCK_BRANCH_OFF <= d[0] < LOCK_BRANCH_OFF + 2)
+    ]
     for off, ba, bb in diffs[:32]:
-        tag = " [SERIAL LITERAL]" if SERIAL_LIT_OFF <= off < SERIAL_LIT_OFF + 8 else ""
+        if SERIAL_LIT_OFF <= off < SERIAL_LIT_OFF + 8:
+            tag = " [SERIAL LITERAL]"
+        elif LOCK_BRANCH_OFF <= off < LOCK_BRANCH_OFF + 2:
+            tag = " [UNLOCK BRANCH]"
+        else:
+            tag = ""
         print(f"  0x{off:06x} (flash 0x{0x08000000 + off:08x}): 0x{ba:02x} -> 0x{bb:02x}{tag}")
     if len(diffs) > 32:
         print(f"  ... ({len(diffs) - 32} more bytes)")
-    if not non_serial and diffs:
-        print("  [VERIFIED] ONLY the 8-byte serial literal at 0x0219a0 differs between these two boards!")
-    elif not diffs:
+    if not diffs:
         print("  [VERIFIED] Code regions are byte-for-byte identical!")
+    elif not non_serial:
+        print("  [VERIFIED] ONLY the 8-byte serial literal at 0x0219a0 differs between these two boards!")
+    elif not non_unlock:
+        print("  [VERIFIED] ONLY the 0x02181a unlock branch differs between these two dumps!")
+    elif not non_serial_or_unlock:
+        print("  [VERIFIED] ONLY the 0x02181a unlock branch and 8-byte serial literal at 0x0219a0 differ!")
     return True
+
+
+def _write_json_atomic(path: Path, data: list[dict]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(data, indent=2, allow_nan=False) + "\n"
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tf:
+            tf.write(text)
+            tf.flush()
+            tmp_path = Path(tf.name)
+        tmp_path.replace(path)
+    except Exception:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def main() -> int:
@@ -220,6 +258,9 @@ def main() -> int:
             print(f"  Serial Lock: {info['lock_status']} | Hardcoded Serial: {info['hardcoded_serial_hex']} ({info['hardcoded_serial_dec']})")
         for sec_name, sec_info in info.get("nvm", {}).items():
             dec = sec_info["decoded"]
+            if "error" in dec:
+                print(f"  NVM {sec_name} ({sec_info['record_count']} records, latest @ {sec_info['latest_offset']}): ERROR - {dec['error']}")
+                continue
             bc = dec["board_config"]
             a0c, a1c = dec["axis0"]["controller"], dec["axis1"]["controller"]
             a0e, a1e = dec["axis0"]["encoder"], dec["axis1"]["encoder"]
@@ -232,8 +273,7 @@ def main() -> int:
     compared = [diff_code(args.dumps[0], other) for other in args.dumps[1:]]
 
     if args.json_out:
-        args.json_out.parent.mkdir(parents=True, exist_ok=True)
-        args.json_out.write_text(json.dumps(results, indent=2) + "\n")
+        _write_json_atomic(args.json_out, results)
         print(f"\nSaved JSON audit to {args.json_out}")
     return 0 if all(compared) else 1
 

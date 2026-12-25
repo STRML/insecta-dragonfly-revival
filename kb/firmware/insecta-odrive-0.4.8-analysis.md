@@ -70,8 +70,12 @@ Saved in NVM and exposed over `odrivetool`:
 | `+0x54` | `float` | `pitch` | Ballscrew pitch in mm/rev (`15.0` mm) |
 | `+0x58` | `float` | `stroke` | Nominal actuator stroke in mm (`600.0` mm) |
 | `+0x5c` | `float` | `turns` | Max motor RPM (`3000.0` RPM → 50 rev/s → 204,800 counts/s at 4096 CPR) |
-| `+0x60` | `bool×4` | `setpoints_in_cpr`, `deadstop_calibrate`, `duty_cycle_limiter`, `charge_pump_enable` | Feature flags |
-| `+0x65` | `bool` | `enable_current_vel_limit` | Dynamic current/velocity limiting flag |
+| `+0x60` | `bool` | `deadstop_calibrate` | Auto-set during boot (`uptime < dead_timer`) in `Axis::do_checks()` |
+| `+0x61` | `uint8` | *(unused/pad)* | Padding byte |
+| `+0x62` | `bool` | `charge_pump_enable` | Enables 150 ms comms watchdog; forced `1` by every `A` frame |
+| `+0x63` | `bool` | `duty_cycle_limiter` | Enables dynamic `current_peak -> current_cont` derating |
+| `+0x64` | `bool` | `setpoints_in_cpr` | Feature flag |
+| `+0x65` | `bool` | `enable_current_vel_limit` | Dynamic current/velocity limiting flag (dead in `.text`) |
 
 ### 3. Additional Custom Fields
 - `encoder.config.center_offset` (`0x02b354`)
